@@ -6,3 +6,12 @@ specifics/
 CLAUDE.local.md
 __pycache__/
 *.pyc
+.env
+.env.*
+*.key
+*.pem
+*.pw
+*.s3keys
+*.config.before
+.pgpass
+*.kdbx
