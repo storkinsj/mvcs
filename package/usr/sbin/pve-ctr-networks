@@ -1,0 +1,211 @@
+#!/usr/bin/python3 -I
+"""Propose a network for every NIC of every VM, and (only with --apply) set it.
+
+  pve-ctr-networks                  print the proposal; changes nothing
+  pve-ctr-networks --only 102,110   only those VMs
+  pve-ctr-networks --apply          set the proposed tags (see "when" below)
+
+A NIC on a VLAN-aware bridge with no tag gets every VLAN when it is plugged in, so its guest can join any network by tagging its
+own frames. This proposes `tag=N` for each such NIC, per NIC, so a VM with two NICs gets two proposals:
+
+  - NIC on a VLAN-aware bridge, no tag        -> GUEST_DEFAULT_TAG (1 = the untagged network), unless the overrides file says otherwise
+  - NIC that already has a tag                -> kept
+  - NIC with an explicit trunks=              -> kept; you decide (a VM meant to carry several VLANs)
+  - NIC on a bridge without VLAN support      -> kept (a physically separate network, such as a DMZ bridge on its own port)
+  - NIC on an SDN VNet                        -> kept (the VNet decides)
+
+Overrides: /etc/pve/ctr-network-overrides (or --overrides FILE), one NIC per line, `#` starts a comment:
+
+    107 net0 5        # VM 107, net0 goes to VLAN 5
+    102 net1 keep     # leave it alone
+
+When a change takes effect: a stopped VM at its next start. A running VM takes it at once, whatever its NIC model: Proxmox moves the
+NIC's tap port to the new VLAN and the guest's link goes down and up (a DHCP client renews, a long connection may drop). So --apply
+skips running VMs unless you add --allow-hotplug. Only the VM's config is written; nothing is restarted and nothing is deleted.
+
+Settings: GUEST_DEFAULT_TAG, GUEST_NETWORK_NAMES (--set KEY=value, environment PVE_CTR_KEY, /etc/pve-ctr.conf).
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, os.environ.get("PVE_CTR_LIB", "/usr/lib/pve-microvm"))
+import ctrconf  # noqa: E402
+
+NODE_CONFIGS = "/etc/pve/nodes"
+OVERRIDES = "/etc/pve/ctr-network-overrides"
+
+
+def pvesh_json(*path):
+    r = subprocess.run(["pvesh", "get", *path, "--output-format", "json"], capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout) if r.returncode == 0 else None
+    except ValueError:
+        return None
+
+
+def pvesh_set(node, vmid, nic, value):
+    r = subprocess.run(["pvesh", "set", f"/nodes/{node}/qemu/{vmid}/config", f"--{nic}", value], capture_output=True, text=True)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def read_vms():
+    """[(vmid, node, name, {netN: option string})] from the live part of every VM config (not the snapshots)."""
+    vms = []
+    for path in glob.glob(f"{NODE_CONFIGS}/*/qemu-server/*.conf"):
+        node, vmid = path.split("/")[-3], os.path.basename(path)[:-5]
+        name, nics = "?", {}
+        for line in open(path).read().splitlines():
+            if line.startswith("["):
+                break
+            m = re.match(r"(name): (.*)", line) or re.match(r"(net\d+): (.*)", line)
+            if m and m[1] == "name":
+                name = m[2]
+            elif m:
+                nics[m[1]] = m[2]
+        vms.append((int(vmid), node, name, nics))
+    return sorted(vms)
+
+
+def parse_nic(text):
+    """(model, mac, {option: value}) of a netN value like 'virtio=BC:24:11:00:00:01,bridge=vmbr0,firewall=1'."""
+    parts = text.split(",")
+    model, _, mac = parts[0].partition("=")
+    return model, mac, dict(p.split("=", 1) for p in parts[1:] if "=" in p)
+
+
+def read_overrides(path):
+    found = {}
+    try:
+        lines = open(path).read().splitlines()
+    except OSError:
+        return found
+    for n, line in enumerate(lines, 1):
+        fields = line.split("#", 1)[0].split()
+        if not fields:
+            continue
+        if len(fields) != 3 or not fields[0].isdigit() or not re.fullmatch(r"net\d+", fields[1]) \
+                or not (fields[2] == "keep" or (fields[2].isdigit() and 1 <= int(fields[2]) <= 4094)):
+            sys.exit(f"pve-ctr-networks: {path}:{n}: expected `VMID netN TAG|keep`, got {line.strip()!r}")
+        found[(int(fields[0]), fields[1])] = fields[2]
+    return found
+
+
+def network_name(tag, names):
+    return names.get(int(tag), f"VLAN {tag}")
+
+
+def propose(vms, vlan_aware, vnets, running, overrides, default_tag, names):
+    """One row per NIC: dict(vmid, node, name, nic, bridge, current, action, tag, why, when, new).
+    action: 'change' (a tag is proposed) or 'keep'."""
+    rows = []
+    for vmid, node, name, nics in vms:
+        for nic, text in sorted(nics.items(), key=lambda kv: int(kv[0][3:])):
+            model, mac, opts = parse_nic(text)
+            bridge = opts.get("bridge", "?")
+            row = dict(vmid=vmid, node=node, name=name, nic=nic, bridge=bridge, model=model, current="", action="keep", tag=None,
+                       why="", when="", new=None, text=text)
+            if bridge in vnets:
+                row["why"] = "SDN VNet: the VNet decides"
+            elif not vlan_aware.get((node, bridge), False):
+                row["why"] = f"{bridge} has no VLAN support: a separate physical network, nothing to tag"
+            elif "tag" in opts:
+                row["current"] = f"tag {opts['tag']}"
+                row["why"] = f"already on {network_name(opts['tag'], names)}"
+            elif "trunks" in opts:
+                row["current"] = f"trunks {opts['trunks']}"
+                row["why"] = "explicit trunks=: you decide (a VM meant to carry several VLANs)"
+            else:
+                row["current"] = "no tag (all VLANs)"
+                choice = overrides.get((vmid, nic))
+                if choice == "keep":
+                    row["why"] = "overrides file: leave alone"
+                else:
+                    tag = int(choice) if choice else default_tag
+                    row.update(action="change", tag=tag, new=f"{text},tag={tag}",
+                               why=f"{'overrides file' if choice else 'default'}: {network_name(tag, names)}")
+                    if running.get(vmid):
+                        row["when"] = "AT ONCE: the guest's link drops and returns (any NIC model); needs --allow-hotplug"
+                    else:
+                        row["when"] = "at the next start (VM is stopped)"
+            rows.append(row)
+    return rows
+
+
+def render(rows, names):
+    out = [f"{'VM':<5} {'NODE':<6} {'NAME':<22} {'NIC':<5} {'BRIDGE':<8} {'NOW':<20} {'PROPOSED':<22} WHY / WHEN"]
+    for r in rows:
+        proposed = f"tag={r['tag']} ({network_name(r['tag'], names)})" if r["action"] == "change" else "no change"
+        why = r["why"] + (f"; {r['when']}" if r["when"] else "")
+        out.append(f"{r['vmid']:<5} {r['node']:<6} {r['name'][:22]:<22} {r['nic']:<5} {r['bridge']:<8} {r['current'] or '-':<20} {proposed:<22} {why}")
+    changes = [r for r in rows if r["action"] == "change"]
+    out += ["", f"{len(rows)} NICs in {len({r['vmid'] for r in rows})} VMs: {len(changes)} proposed changes, {len(rows) - len(changes)} left as they are."]
+    if changes:
+        out += ["", "The commands --apply would run (one per NIC; each writes only that VM's config):"]
+        out += [f"  pvesh set /nodes/{r['node']}/qemu/{r['vmid']}/config --{r['nic']} '{r['new']}'" for r in changes]
+    return "\n".join(out)
+
+
+def main():
+    p = ctrconf.PagedParser(prog="pve-ctr-networks", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--apply", action="store_true", help="write the proposed tags to the VM configs")
+    p.add_argument("--allow-hotplug", action="store_true", help="with --apply: also change running VMs whose NIC is re-plugged at once")
+    p.add_argument("--only", metavar="IDS", help="comma separated VM ids")
+    p.add_argument("--overrides", default=OVERRIDES, metavar="FILE")
+    p.add_argument("--set", action="append", default=[], metavar="KEY=value")
+    opts = p.parse_args()
+    flags = {}
+    for item in opts.set:
+        key, sep, value = item.partition("=")
+        if not sep or key not in ctrconf.BY_KEY:
+            sys.exit(f"pve-ctr-networks: --set {item!r}: expected KEY=value")
+        flags[key] = value
+    try:
+        values, _ = ctrconf.resolve(flags)
+    except ctrconf.ConfigError as e:
+        sys.exit(f"pve-ctr-networks: {e}")
+    names = {}
+    for item in filter(None, values["GUEST_NETWORK_NAMES"].split(",")):
+        k, _, v = item.partition("=")
+        if k.strip().isdigit():
+            names[int(k)] = v.strip()
+    vms = read_vms()
+    if opts.only:
+        keep = {int(x) for x in opts.only.split(",") if x.strip().isdigit()}
+        vms = [v for v in vms if v[0] in keep]
+    nodes = {v[1] for v in vms}
+    vlan_aware = {}
+    for node in nodes:
+        for iface in pvesh_json(f"/nodes/{node}/network") or []:
+            vlan_aware[(node, iface.get("iface"))] = bool(iface.get("bridge_vlan_aware"))
+    vnets = {v["vnet"] for v in pvesh_json("/cluster/sdn/vnets") or []}
+    running = {r["vmid"]: r.get("status") == "running" for r in pvesh_json("/cluster/resources", "--type", "vm") or []}
+    rows = propose(vms, vlan_aware, vnets, running, read_overrides(opts.overrides), values["GUEST_DEFAULT_TAG"], names)
+    print(render(rows, names))
+    if not opts.apply:
+        print("\nNothing was changed. Review, put corrections in the overrides file, then run with --apply.")
+        return
+    print("\n== applying")
+    done = skipped = failed = 0
+    for r in [r for r in rows if r["action"] == "change"]:
+        label = f"VM {r['vmid']} {r['nic']}"
+        if r["when"].startswith("AT ONCE") and not opts.allow_hotplug:
+            print(f"[skip] {label}: VM is running, its link would drop and return; add --allow-hotplug at a quiet time")
+            skipped += 1
+            continue
+        code, out = pvesh_set(r["node"], r["vmid"], r["nic"], r["new"])
+        check = [n for v, nd, nm, n in read_vms() if v == r["vmid"]]
+        ok = code == 0 and check and f"tag={r['tag']}" in (check[0].get(r["nic"]) or "")
+        print(f"[{'done' if ok else 'FAIL'}] {label}: tag={r['tag']} {('(' + r['when'] + ')') if ok else out[:200]}")
+        done += bool(ok)
+        failed += not ok
+    print(f"\n{done} changed, {skipped} skipped, {failed} failed. Nothing was restarted.")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

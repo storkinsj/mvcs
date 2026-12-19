@@ -1,0 +1,6 @@
+[Unit]
+Description=pve-ctr: page when a guest NIC can use more than one VLAN
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/pve-ctr vlan-guard --alert

@@ -1,0 +1,195 @@
+#!/usr/bin/python3 -I
+"""pve-ctr-logd: keep what each container writes to its console in the systemd journal, so `pve-ctr logs` has something to show.
+
+A container's output goes to the VM's serial port. QEMU hands that port to ONE client at a time through a socket
+(/run/qemu-server/VMID.serial0) and throws the output away while nobody is connected. This daemon is that client, for every
+container VM on this node, and writes each line to the journal (identifier pve-ctr, fields CTR_VMID and CTR_NAME).
+
+It does not take the console away from people: `qm terminal` and the console in the web interface connect to the same
+socket. When one of them is waiting for it, the daemon lets go, queues up again behind them and logs again once they leave.
+What is written while a person has the console is on their screen but not in the journal.
+
+Only the first fraction of a second of a boot can be missed: the socket is looked for four times a second.
+"""
+import glob
+import os
+import re
+import select
+import socket
+import subprocess
+import sys
+import time
+
+NODE_CONFIGS = "/etc/pve/nodes"
+RUN_DIR = "/run/qemu-server"
+JOURNAL = "/run/systemd/journal/socket"
+MAX_LINE = 8192  # a longer line is cut here
+LOOK_S = 0.25  # how often missing sockets are looked for and data is read
+CHECK_S = 2.0  # how often `ss` is asked who holds each console and who waits for it (about 3 ms of CPU each time)
+LIST_S = 5.0  # how often the VM list of this node is read again
+LET_GO_S = 2.0  # after letting go, the time the waiting person has to get in before the daemon queues up again
+PARTIAL_S = 2.0  # a line without a newline is written after this long
+
+
+def our_vms(node, configs=NODE_CONFIGS):
+    """{vmid: name} of the VMs on this node that pve-ctr made (their config carries pve-ctr's blob)."""
+    vms = {}
+    for path in glob.glob(f"{configs}/{node}/qemu-server/*.conf"):
+        try:
+            with open(path) as f:
+                text = f.read()
+        except OSError:
+            continue
+        if "name=opt/ctr/config," in text:
+            name = re.search(r"^name: (.*)$", text, re.M)
+            vms[int(os.path.basename(path)[:-5])] = name[1].strip() if name else "?"
+    return vms
+
+
+def socket_state(text):
+    """From `ss -xanH` (without -p, which costs five times as much): ({socket file name: connections waiting to be accepted},
+    {socket file name: inode of the client QEMU accepted}). The accepted connection is the one ESTAB row whose own address is the socket."""
+    waiting, holder = {}, {}
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) < 8 or not f[0].startswith("u_") or not f[4].startswith("/"):  # a client's own end has no path
+            continue
+        base = os.path.basename(f[4])
+        if f[1] == "LISTEN":
+            waiting[base] = int(f[2])
+        elif f[1] == "ESTAB" and f[6] == "*":
+            holder[base] = int(f[7])  # the accepted connection's peer is the client
+    return waiting, holder
+
+
+def ask_ss():
+    try:
+        return socket_state(subprocess.run(["ss", "-xanH"], capture_output=True, text=True, timeout=10).stdout)
+    except (OSError, subprocess.SubprocessError):
+        return {}, {}
+
+
+ESCAPES = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")  # colour and cursor codes
+CONTROLS = re.compile(rb"[\x00-\x08\x0b-\x1f\x7f]")  # what is left of the control characters (a tab stays)
+
+
+def clean(line):
+    """A console line as plain text: the journal shows a line with control characters as `[N B blob data]`."""
+    return CONTROLS.sub(b"", ESCAPES.sub(b"", line))
+
+
+def journal_message(vmid, name, line):
+    return (b"MESSAGE=" + clean(line)[:MAX_LINE] + b"\nSYSLOG_IDENTIFIER=pve-ctr\nPRIORITY=6\nCTR_VMID=%d\nCTR_NAME=" % vmid
+            + name.encode() + b"\n")
+
+
+class Console:
+    def __init__(self, vmid, name, path):
+        self.vmid, self.name, self.path = vmid, name, path
+        self.sock = None
+        self.buf = b""
+        self.last_data = 0.0
+        self.retry = 0.0
+        self.attached = False  # QEMU accepted this connection (it is the one console client)
+
+    def close(self):
+        if self.sock:
+            self.sock.close()
+        self.sock, self.attached, self.buf = None, False, b""
+
+
+class Collector:
+    def __init__(self, node, send, ask=ask_ss, configs=NODE_CONFIGS, run_dir=RUN_DIR, clock=time.monotonic):
+        self.node, self.send, self.ask, self.configs, self.run_dir, self.clock = node, send, ask, configs, run_dir, clock
+        self.consoles = {}
+        self.listed = self.checked = float("-inf")
+        self.waiting, self.holder = {}, {}
+
+    def refresh(self):
+        vms = our_vms(self.node, self.configs)
+        for vmid in list(self.consoles):
+            if vmid not in vms or self.consoles[vmid].name != vms[vmid]:
+                self.consoles.pop(vmid).close()
+        for vmid, name in vms.items():
+            self.consoles.setdefault(vmid, Console(vmid, name, f"{self.run_dir}/{vmid}.serial0"))
+
+    def emit(self, c, data, final=False):
+        c.buf += data
+        c.last_data = self.clock()
+        *lines, c.buf = c.buf.split(b"\n")
+        if final and c.buf:
+            lines.append(c.buf)
+            c.buf = b""
+        while len(c.buf) > MAX_LINE:
+            lines.append(c.buf[:MAX_LINE])
+            c.buf = c.buf[MAX_LINE:]
+        for line in lines:
+            self.send(journal_message(c.vmid, c.name, line.rstrip(b"\r")))
+
+    def step(self, timeout=LOOK_S):
+        now = self.clock()
+        if now - self.listed >= LIST_S:
+            self.listed = now
+            self.refresh()
+        for c in self.consoles.values():
+            if c.sock is None and now >= c.retry and os.path.exists(c.path):
+                s = socket.socket(socket.AF_UNIX)
+                try:
+                    s.connect(c.path)
+                except OSError:
+                    s.close()
+                    c.retry = now + 1
+                    continue
+                s.setblocking(False)
+                c.sock = s
+        if now - self.checked >= CHECK_S and any(c.sock for c in self.consoles.values()):
+            self.checked = now
+            self.waiting, self.holder = self.ask()
+            for c in self.consoles.values():
+                if not c.sock:
+                    continue
+                base = os.path.basename(c.path)
+                c.attached = self.holder.get(base) == os.fstat(c.sock.fileno()).st_ino
+                if c.attached and self.waiting.get(base, 0) > 0:  # someone wants the console: let go, queue up behind them
+                    self.emit(c, b"", final=True)
+                    c.close()
+                    c.retry = now + LET_GO_S
+        socks = {c.sock: c for c in self.consoles.values() if c.sock}
+        for s in select.select(list(socks), [], [], timeout)[0]:
+            c = socks[s]
+            try:
+                data = s.recv(65536)
+            except BlockingIOError:
+                continue
+            except OSError:
+                data = b""
+            if not data:  # the VM stopped
+                self.emit(c, b"", final=True)
+                c.close()
+                c.retry = now + 1
+            else:
+                c.attached = True  # data only reaches the client QEMU accepted
+                self.emit(c, data)
+        for c in self.consoles.values():
+            if c.buf and now - c.last_data >= PARTIAL_S:
+                self.emit(c, b"", final=True)
+
+
+def main():
+    if os.geteuid() != 0:
+        sys.exit("pve-ctr-logd: must run as root")
+    journal = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+
+    def send(message):
+        try:
+            journal.sendto(message, JOURNAL)
+        except OSError:
+            pass  # the journal is restarting: a lost line is better than a stopped daemon
+
+    collector = Collector(socket.gethostname(), send)
+    while True:
+        collector.step()
+
+
+if __name__ == "__main__":
+    main()

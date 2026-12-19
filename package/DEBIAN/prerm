@@ -1,0 +1,8 @@
+#!/bin/sh
+# Removing the package backs the patch out. If that fails, keep the package so it can be fixed.
+set -e
+case "$1" in
+    remove|deconfigure)
+        systemctl disable --now pve-ctr-quota.timer pve-ctr-orphans.timer pve-ctr-vlanguard.timer pve-ctr-logd.service >/dev/null 2>&1 || true
+        /usr/sbin/pve-microvm revert ;;
+esac

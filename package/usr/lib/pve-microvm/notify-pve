@@ -1,0 +1,23 @@
+#!/bin/bash
+# Default notifier: page through Proxmox's notification system (severity error, so a matcher on severity routes it), with mail to
+# root as the fallback. It uses its own notification template, pve-microvm-alert, written on first use to the cluster-wide
+# template directory (PVE_NOTIFY_TEMPLATES overrides the directory). Override the whole script with /etc/pve-microvm/notify.
+HOST=$(hostname -s)
+TEMPLATE=pve-microvm-alert
+TDIR=${PVE_NOTIFY_TEMPLATES:-/etc/pve/notification-templates/default}
+# PVE::Notify needs <name>-subject and <name>-body; make them once, never overwrite what is there
+if mkdir -p "$TDIR" 2>/dev/null; then
+    [ -e "$TDIR/$TEMPLATE-subject.txt.hbs" ] || printf '{{title}}\n' > "$TDIR/$TEMPLATE-subject.txt.hbs"
+    [ -e "$TDIR/$TEMPLATE-body.txt.hbs" ] || printf '{{body}}\n\n--\npve-microvm on {{hostname}} | severity: {{severity}}\n' > "$TDIR/$TEMPLATE-body.txt.hbs"
+fi
+TITLE="pve-microvm needs attention on $HOST"
+BODY=$1
+out=$(perl -MPVE::Notify -e '
+  my ($t,$b,$h)=@ARGV;
+  PVE::Notify::notify("error","pve-microvm-alert",{title=>$t,body=>$b,hostname=>$h,severity=>"error"},{hostname=>$h,type=>"microvm-patch"});' \
+  "$TITLE" "$BODY" "$HOST" 2>&1)
+rc=$?
+if [ "$rc" != 0 ] || echo "$out" | grep -qiE 'error|could not|failed'; then
+    echo "PVE notification failed: $out" >&2
+    printf 'Subject: [error] %s\n\n%s\n' "$TITLE" "$BODY" | /usr/sbin/sendmail root
+fi

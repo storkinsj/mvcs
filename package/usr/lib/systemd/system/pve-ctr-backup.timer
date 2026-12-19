@@ -1,0 +1,10 @@
+[Unit]
+Description=run pve-ctr-backup every night (enable it on ONE node: systemctl enable --now pve-ctr-backup.timer)
+
+[Timer]
+OnCalendar=*-*-* 02:00
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

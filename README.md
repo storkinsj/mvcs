@@ -1,0 +1,83 @@
+# pve-microvm-local: OCI containers as microVMs on Proxmox VE
+
+`pve-ctr` runs an OCI image (anything on a container registry) as a small QEMU `microvm` virtual machine on a Proxmox VE 9 cluster.
+Each container gets its own kernel, so it is isolated like a VM, and it is managed like a VM: `qm`, the web UI, the firewall and
+permissions all work. A container keeps its data in a folder on CephFS, served over NFS by a per-node NFS-Ganesha, with a size
+limit the container cannot change.
+
+If Proxmox's own LXC containers from OCI images are isolation enough for your workload, use those: they need no patch and no glue.
+This project is for workloads that need their own kernel (untrusted images, kernel features).
+
+## What you get
+
+    pve-ctr create 200 docker.io/library/postgres:19-alpine --name db --volume /var/lib/postgresql \
+            --env POSTGRES_PASSWORD=... --expose 5432 --restart on-failure
+    pve-ctr ls                       every container: node, status, image, address, exposed ports, restart policy
+    pve-ctr logs 200 -f              what it wrote to its console, from every node, merged by time
+    pve-ctr update 200               pull the image again and swap the root disk; the data stays (rollback: pve-ctr rollback 200)
+    pve-ctr move 200 NODE            stop, move offline, start on another node
+    pve-ctr destroy 200              remove the VM and its folder
+    pve-ctr-backup run               back up every container's folder to a Proxmox Backup Server (nightly with the timer)
+
+Every command has a manual-page style `--help`; every setting is a command line flag, an environment variable
+(`PVE_CTR_<KEY>`) and a line in `/etc/pve-ctr.conf`; `pve-ctr config` shows each value and where it came from.
+
+## How it works, in one paragraph
+
+`pve-ctr create` pulls the image with `skopeo`, unpacks it with `umoci`, and builds a read-only root disk (erofs, else ext4) on
+Ceph RBD. The container's settings (command, environment, user, volumes, restart policy) go to the guest as a small JSON blob through
+QEMU's `fw_cfg`. The guest boots our own minimal kernel and `ctr-init` (a static Go init in `ctr-init/`), which mounts the root disk
+read-only with a RAM overlay, mounts the NFS volumes, and starts the entrypoint with `crun`. When the container exits, the VM powers
+off, or starts over if the restart policy says so. The `microvm` machine type needs a small patch to `qemu-server`; the package applies
+it and asks again after every `qemu-server` update.
+
+## Requirements
+
+- Proxmox VE 9.x (developed on 9.2) with Ceph (RBD for root disks, a CephFS for container data). A patch exists for each
+  `qemu-server` version tested, in `patches/`; see `docs/microvm-patch-status.md`.
+- Root on the nodes. The package depends on `python3`, `skopeo`, `umoci`, `e2fsprogs`, `patch`, `perl`.
+- A guest kernel and `ctr-init`, built here (`kernel/build.sh`, `ctr-init/build.sh`; Go and a kernel build environment) and carried
+  in the package, or copied to `/var/lib/vz/template/qemu/` yourself.
+- For backups: a Proxmox Backup Server and an API token that may back up to a datastore.
+
+## Install
+
+    ./build.sh                                  makes dist/pve-microvm-local_<version>_all.deb (needs only dpkg-deb)
+    dpkg -i pve-microvm-local_<version>_all.deb on every node
+    pve-ctr-setup status                        what exists and what is missing; changes nothing
+    pve-ctr-setup cluster --apply               once: SDN VNet, CephFS, firewall groups and rules
+    pve-ctr-setup node --apply                  on every node: storage address, NFS-Ganesha, boot files
+
+Without `--apply` the setup scripts only print what they would do, and every step checks first, so running them again is safe. Read
+`pve-ctr-setup --help` and `docs/storage-pilot.md` ("Portable setup") first. Then put your site's values (DNS server, client networks,
+backup server) in `/etc/pve-ctr.conf`: the file lists every setting, commented out, with its default.
+
+## Limits you should know about
+
+- **No live migration.** A running microVM cannot be live-migrated (`cpu: host` guests do not resume on a different CPU), so
+  `pve-ctr move` stops, migrates offline and starts. Start containers on the node with the oldest CPU (`START_NODE`) so they can run
+  on any node.
+- **A QEMU bug with 2048 MB guests.** QEMU's microvm machine can load the initramfs over the ACPI tables (QEMU issue 3454). The build
+  pads `ctr-init.gz` to a whole number of pages to avoid it; if you replace that file, keep its size a multiple of 4096
+  (`docs/storage-pilot.md`, "The initramfs is padded").
+- **No exec or shell into a container yet**, no health checks, no secrets store, no registry login. Logs are the console; config
+  changes after create are limited (`update --restart`, `--ip`, `--expose`, `--image`).
+- **Backups cover the data folders.** The VM configuration is a normal `vzdump` job; a database dump is not made for you.
+- Tested on one four-node cluster. A fresh cluster is the real test of `pve-ctr-setup`.
+
+## Where things are
+
+| path | what |
+|---|---|
+| `package/` | the Debian package: `pve-ctr`, `pve-ctr-setup`, `pve-ctr-networks`, `pve-ctr-logd`, `pve-ctr-backup`, systemd units |
+| `ctr-init/` | the guest init (Go) and its tests |
+| `kernel/` | the guest kernel's build and config fragment |
+| `patches/`, `tools/` | the `qemu-server` patches and the scripts that make them |
+| `test/` | checks for every script (`python3 -I test/pve-ctr-checks.py`, and the setup, logd and backup ones); `go test` in `ctr-init/` |
+| `docs/micro-vm-container-design.md` | the design and the decisions behind it |
+| `docs/storage-pilot.md` | the build log: what was tried, measured and decided, newest last |
+
+## Licence and credit
+
+MIT, see `LICENSE`. The `qemu-server` patches derive from credativ's FrOSCon 2026 microvm work
+(https://github.com/credativ/FrOSCon2026-microvm, also MIT); its notice is in `THIRD-PARTY-NOTICES.md`.

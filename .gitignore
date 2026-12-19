@@ -1,0 +1,8 @@
+dist/
+.rebase.*/
+kernel/output/
+ctr-init/output/
+specifics/
+CLAUDE.local.md
+__pycache__/
+*.pyc

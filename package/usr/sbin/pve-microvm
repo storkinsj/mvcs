@@ -1,0 +1,265 @@
+#!/bin/bash
+# Apply, back out and repair the qemu-server microvm patch. Nothing is patched without a yes.
+set -euo pipefail
+
+ROOT=/usr/share/perl5
+FILES=(PVE/QemuServer.pm PVE/QemuServer/DriveDevice.pm PVE/QemuServer/Machine.pm PVE/QemuServer/USB.pm)
+STATE=/var/lib/pve-microvm
+BACKUPS=$STATE/backups
+APPLIED=$STATE/applied.patch # exact copy of what is applied, so it can be reversed after a package update
+PATCHDIRS=(/etc/pve-microvm/patches /usr/lib/pve-microvm/patches) # a hand-fixed patch in /etc wins
+KERNELS=/var/lib/vz/template/qemu
+NOTIFY=/etc/pve-microvm/notify # optional override executable, gets the message as $1
+[ -x "$NOTIFY" ] || NOTIFY=/usr/lib/pve-microvm/notify-pve
+SERVICES=(pvedaemon pveproxy pvestatd pvescheduler pve-ha-lrm)
+PENDING=/run/pve-microvm.pending
+BROKEN=/run/pve-microvm.broken
+
+say() { echo "pve-microvm: $*"; }
+notify() {
+    say "$*"
+    logger -p daemon.err -t pve-microvm -- "$*" 2>/dev/null || true
+    if [ -x "$NOTIFY" ]; then
+        "$NOTIFY" "$(hostname): $*" || say "WARNING: $NOTIFY failed"
+    fi
+}
+qsver() { dpkg-query -W -f='${Version}' qemu-server; }
+dry() { patch -p1 -d "$ROOT" --fuzz=0 --dry-run -f -s "$@" >/dev/null 2>&1; }
+
+all_patches() {
+    local d p
+    for d in "${PATCHDIRS[@]}"; do
+        for p in "$d"/*.patch; do [ -f "$p" ] && echo "$p"; done
+    done
+}
+
+# prints the patch that is currently applied, if any
+applied_patch() {
+    local p
+    for p in "$APPLIED" $(all_patches); do
+        if [ -f "$p" ] && dry -R <"$p"; then echo "$p"; return 0; fi
+    done
+    return 1
+}
+
+# the patch of this package (or in /etc) that is applied, if any
+current_patch() {
+    local p
+    for p in $(all_patches); do
+        if dry -R <"$p"; then echo "$p"; return 0; fi
+    done
+    return 1
+}
+
+# for an older applied patch: prints a patch that applies once the old one is reversed
+replacement_patch() {
+    local tmp p f found=
+    tmp=$(mktemp -d)
+    for f in "${FILES[@]}"; do mkdir -p "$tmp/${f%/*}"; cp "$ROOT/$f" "$tmp/$f"; done
+    if patch -p1 -d "$tmp" --fuzz=0 -R -s -f --no-backup-if-mismatch <"$APPLIED" >/dev/null 2>&1; then
+        for p in $(all_patches); do
+            if patch -p1 -d "$tmp" --fuzz=0 -N -s -f --dry-run <"$p" >/dev/null 2>&1; then found=$p; break; fi
+        done
+    fi
+    rm -rf "$tmp"
+    [ -n "$found" ] && echo "$found"
+}
+
+applicable_patch() {
+    local p
+    for p in $(all_patches); do
+        if dry -N <"$p"; then echo "$p"; return 0; fi
+    done
+    return 1
+}
+
+# backup <reason> [patch]: save the current files and guest kernels, print the backup id.
+# Callers run it in $(...), where bash ignores set -e: every step is checked, and so is the call.
+backup() {
+    local base id dir n=1
+    base="$(date -u +%Y%m%dT%H%M%SZ)-$(qsver)-$1" || return 1
+    id=$base
+    while [ -e "$BACKUPS/$id" ]; do n=$((n + 1)); id=$base.$n; done
+    dir=$BACKUPS/$id
+    mkdir -p "$dir" || return 1
+    if ! { tar -C "$ROOT" -cf "$dir/files.tar" "${FILES[@]}" &&
+        qsver >"$dir/qemu-server.version" &&
+        { [ -z "${2:-}" ] || cp "$2" "$dir/used.patch"; } &&
+        { [ ! -d "$KERNELS" ] || cp -a "$KERNELS" "$dir/guest-kernels"; } &&
+        (cd "$dir" && find . -type f ! -name SHA256SUMS -exec sha256sum {} + >SHA256SUMS); }; then
+        rm -rf "$dir" # half a backup must not be offered for a restore
+        return 1
+    fi
+    echo "$id"
+}
+
+restart_services() {
+    if [ ! -d /run/systemd/system ]; then say "no systemd here, not restarting services"; return; fi
+    local s
+    for s in "${SERVICES[@]}"; do
+        systemctl try-reload-or-restart "$s" || notify "could not restart $s, restart it by hand"
+    done
+}
+
+compiles() { perl -e 'use PVE::QemuServer; use PVE::QemuServer::USB;' >/dev/null 2>&1; }
+
+restore_files() { # <backup dir>
+    (cd "$1" && sha256sum -c --quiet SHA256SUMS) || { say "backup is damaged: $1"; return 1; }
+    [ "$(cat "$1/qemu-server.version")" = "$(qsver)" ] || {
+        say "backup is of qemu-server $(cat "$1/qemu-server.version"), installed is $(qsver); not restoring"
+        return 1
+    }
+    tar -C "$ROOT" -xf "$1/files.tar"
+}
+
+# Returns non-zero with the files unpatched. Called where bash ignores set -e: check every step.
+do_apply() { # <patch>
+    local id
+    if ! compiles; then
+        touch "$BROKEN"
+        notify "qemu-server $(qsver) does not load even unpatched (half-finished upgrade?); nothing changed"
+        return 1
+    fi
+    if ! id=$(backup unpatched "$1"); then
+        notify "could not back up the qemu-server files; not patched"
+        return 1
+    fi
+    say "backup of the unpatched files: $BACKUPS/$id"
+    if ! patch -p1 -d "$ROOT" --fuzz=0 -N -s --no-backup-if-mismatch <"$1" || ! compiles; then
+        touch "$BROKEN"
+        if restore_files "$BACKUPS/$id"; then
+            notify "${1##*/} did not apply or qemu-server no longer loads with it; unpatched files restored"
+        else
+            notify "${1##*/} failed and restoring FAILED; restore by hand from $BACKUPS/$id"
+        fi
+        return 1
+    fi
+    cp "$1" "$APPLIED" || { notify "patched, but could not record the patch in $APPLIED"; return 1; }
+    rm -f "$PENDING" "$BROKEN"
+    restart_services
+    say "applied ${1##*/} to qemu-server $(qsver)"
+}
+
+# swap the applied old patch for a new one; if that fails, the old one stays
+replace_patch() { # <old patch> <new patch>
+    local id
+    if ! id=$(backup old-patch "$1"); then
+        notify "could not back up the qemu-server files; the older patch is left as it is"
+        return 1
+    fi
+    say "backup of the files with the old patch: $BACKUPS/$id"
+    if patch -p1 -d "$ROOT" --fuzz=0 -R -s --no-backup-if-mismatch <"$BACKUPS/$id/used.patch" &&
+        rm -f "$APPLIED" && do_apply "$2"; then
+        return 0
+    fi
+    if restore_files "$BACKUPS/$id" && cp "$BACKUPS/$id/used.patch" "$APPLIED"; then
+        rm -f "$BROKEN"
+        touch "$PENDING"
+        notify "could not replace the patch; the older patch is back in place and still needs replacing"
+    else
+        touch "$BROKEN"
+        notify "replacing the patch FAILED and so did going back; restore by hand from $BACKUPS/$id"
+    fi
+    return 1
+}
+
+cmd_apply() { # [--yes]
+    local p ans old=
+    if current_patch >/dev/null; then
+        rm -f "$PENDING" "$BROKEN"
+        say "already applied (qemu-server $(qsver))"
+        return 0
+    fi
+    if applied_patch >/dev/null; then
+        old=$APPLIED
+        if ! p=$(replacement_patch); then
+            notify "an older patch is applied and none of the new ones fits qemu-server $(qsver); left as it is"
+            return 2
+        fi
+    elif ! p=$(applicable_patch); then
+        touch "$BROKEN"
+        rm -f "$PENDING"
+        local id saved
+        if id=$(backup no-patch-applies); then saved="New files to rebase against: $BACKUPS/$id"
+        else saved="Saving a copy of the new files FAILED."; fi
+        notify "no patch applies to qemu-server $(qsver), nothing changed; microVMs cannot start. $saved"
+        return 2
+    fi
+    rm -f "$BROKEN"
+    if [ "${1:-}" != --yes ]; then
+        if [ "${DEBIAN_FRONTEND:-}" = noninteractive ] || [ ! -t 0 ] || [ ! -t 1 ]; then
+            touch "$PENDING"
+            local what="is not patched"
+            [ -z "$old" ] || what="has an old patch"
+            if [ -n "${PVE_MICROVM_NO_NOTIFY:-}" ]; then # a person is installing by hand and applies next
+                say "qemu-server $(qsver) $what; run: pve-microvm apply"
+            else
+                notify "qemu-server $(qsver) $what; someone needs to run: pve-microvm apply"
+            fi
+            return 3
+        fi
+        echo
+        if [ -n "$old" ]; then say "qemu-server $(qsver) has an older version of the patch. Replace it."
+        else say "qemu-server $(qsver) is not patched."; fi
+        echo "  patch:    $p"
+        echo "  restarts: ${SERVICES[*]}"
+        echo "  A backup of the current files is taken first."
+        read -r -p "Apply it now? [y/N] " ans || ans=
+        if [[ ! $ans =~ ^[Yy]$ ]]; then
+            touch "$PENDING"
+            say "not applied. Run 'pve-microvm apply' when ready."
+            return 3
+        fi
+    fi
+    if [ -n "$old" ]; then
+        replace_patch "$old" "$p"
+    else
+        do_apply "$p"
+    fi
+}
+
+cmd_revert() {
+    local p id
+    if ! p=$(applied_patch); then say "not applied, nothing to revert"; return 0; fi
+    id=$(backup patched "$p") || { say "could not back up the files; not reverted"; return 1; }
+    say "backup of the patched files: $BACKUPS/$id"
+    patch -p1 -d "$ROOT" --fuzz=0 -R -s --no-backup-if-mismatch <"$p"
+    rm -f "$APPLIED" "$PENDING" "$BROKEN"
+    restart_services
+    say "reverted; qemu-server $(qsver) files are as packaged"
+}
+
+cmd_status() {
+    local p
+    echo "qemu-server: $(qsver)"
+    if p=$(applied_patch); then echo "state: applied ($p)"
+    elif p=$(applicable_patch); then echo "state: not applied, $p would apply"
+    else echo "state: no patch applies"; fi
+    echo "backups:"
+    ls -1 "$BACKUPS" 2>/dev/null | sed 's/^/  /' || true
+}
+
+cmd_restore() { # <backup id>
+    local dir=$BACKUPS/${1:?usage: pve-microvm restore <backup id>}
+    [ -d "$dir" ] || { say "no such backup: $1"; return 1; }
+    local id
+    id=$(backup before-restore) || { say "could not back up the current files; not restored"; return 1; }
+    say "backup of the current files: $BACKUPS/$id"
+    restore_files "$dir"
+    rm -f "$APPLIED"
+    restart_services
+    say "restored $1. Guest kernels are not copied back; they are in $dir/guest-kernels if present"
+}
+
+[ "$(id -u)" = 0 ] || { say "must run as root"; exit 1; }
+mkdir -p "$BACKUPS"
+exec 9>"$STATE/lock"
+flock 9
+
+case "${1:-}" in
+    apply) cmd_apply "${2:-}" ;;
+    revert) cmd_revert ;;
+    status) cmd_status ;;
+    restore) cmd_restore "${2:-}" ;;
+    *) echo "usage: pve-microvm status | apply [--yes] | revert | restore <backup id>"; exit 64 ;;
+esac

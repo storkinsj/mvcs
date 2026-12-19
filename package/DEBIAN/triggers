@@ -1,0 +1,2 @@
+interest-noawait /usr/share/perl5/PVE/QemuServer
+interest-noawait /usr/share/perl5/PVE/QemuServer.pm

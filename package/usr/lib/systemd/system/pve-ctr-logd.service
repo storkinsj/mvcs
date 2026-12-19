@@ -1,0 +1,13 @@
+[Unit]
+Description=pve-ctr: keep each container's console output in the journal (pve-ctr logs)
+After=pve-cluster.service systemd-journald.service
+
+[Service]
+ExecStart=/usr/sbin/pve-ctr-logd
+Restart=always
+RestartSec=2
+# a chatty container must not have its lines dropped by the journal's rate limit
+LogRateLimitIntervalSec=0
+
+[Install]
+WantedBy=multi-user.target

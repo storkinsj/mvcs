@@ -1,0 +1,515 @@
+#!/usr/bin/python3 -I
+"""Set up what pve-ctr needs besides the package: the storage network, a CephFS, NFS-Ganesha, firewall rules.
+
+  pve-ctr-setup status               what exists and what is missing (changes nothing)
+  pve-ctr-setup cluster [--apply]    once per cluster: SDN zone and VNet, CephFS, firewall groups and rules
+  pve-ctr-setup node [--apply]       on every node: storage address, NFS-Ganesha, boot files
+        [--mds | --no-mds]           a metadata server here: by default one is made while the cluster has fewer than MDS_COUNT (2)
+        [--host-firewall]            also turn this node's firewall on, with a 10 minute automatic revert
+  pve-ctr-setup confirm-firewall     cancel that revert once you checked that you can still reach the node
+
+Without --apply it only prints what it would run. Every step checks first, so running it again is safe.
+Names and addresses: --set KEY=value, environment PVE_CTR_KEY, or /etc/pve-ctr.conf, in that order of precedence;
+`pve-ctr-setup config` shows each value and where it came from. Run `cluster` first, then SDN Apply, then `node` on each node.
+"""
+import argparse
+import ipaddress
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.environ.get("PVE_CTR_LIB", "/usr/lib/pve-microvm"))
+import ctrconf  # noqa: E402  (settings: --set KEY=value > environment PVE_CTR_KEY > /etc/pve-ctr.conf > default)
+
+CONF = {key: str(default) for key, default, *_ in ctrconf.SETTINGS}
+INTERFACES_FILE = "/etc/network/interfaces.d/zz-ctrstor-host"
+BOOT_SOURCE = "/usr/share/pve-microvm/boot"
+BOOT_DIR = "/var/lib/vz/template/qemu"
+BOOT_FILES = ("vmlinuz-slim", "ctr-init.gz")
+GUARD_UNIT = "pve-ctr-fw-guard"
+GANESHA_CONF = "/etc/ganesha/ganesha.conf"
+
+
+def load_config(flags=None):
+    """Fill CONF from flags, environment, file and defaults; returns (values, where each came from)."""
+    try:
+        values, sources = ctrconf.resolve(flags)
+    except ctrconf.ConfigError as e:
+        sys.exit(f"pve-ctr-setup: {e}")
+    CONF.update({k: str(v) for k, v in values.items()})
+    return values, sources
+
+
+def sh(*cmd, input=None):
+    """(exit code, output) of a command; never raises."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, input=input)
+    except OSError as e:
+        return 127, str(e)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def pvesh(*path):
+    code, out = sh("pvesh", "get", *path, "--output-format", "json")
+    try:
+        return json.loads(out) if code == 0 else None
+    except ValueError:
+        return None
+
+
+class Step:
+    """name, a check that returns None when done or a reason when not, and the actions: argv lists, or
+    ("write", path, text, mode) / ("call", function)."""
+    def __init__(self, name, check, actions, note=""):
+        self.name, self.check, self.actions, self.note = name, check, actions, note
+
+
+def show(action):
+    if action[0] == "write":
+        return f"write {action[1]} (mode {action[3]:o}):\n      " + action[2].rstrip().replace("\n", "\n      ")
+    if action[0] == "call":
+        return action[2]
+    return " ".join(a if a and all(c not in a for c in " ;'\"") else repr(a) for a in action)
+
+
+def perform(action):
+    if action[0] == "write":
+        _, path, text, mode = action
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.chmod(path, mode)
+        return 0, ""
+    if action[0] == "call":
+        return action[1]()
+    return sh(*action)
+
+
+SETTLE_SECONDS = 90  # daemons (a metadata server, Ganesha) take a few seconds to show up after they are started
+
+
+def settle(check):
+    """Run a check until it passes or SETTLE_SECONDS are over: right after `systemctl start` or `pveceph mds create` the
+    thing is not visible yet, and the first real run on a node stopped on exactly that. Returns the last reason or None."""
+    for _ in range(SETTLE_SECONDS // 3 + 1):
+        why = check()
+        if why is None:
+            return None
+        time.sleep(3)
+    return why
+
+
+def run_steps(steps, apply):
+    failed = False
+    for st in steps:
+        why = st.check()
+        if why is None:
+            print(f"[ok]   {st.name}")
+            continue
+        print(f"[todo] {st.name}: {why}")
+        for a in st.actions():
+            print(f"      $ {show(a)}")
+        if st.note:
+            print(f"      note: {st.note}")
+        if not apply:
+            failed = True
+            continue
+        for a in st.actions():
+            code, out = perform(a)
+            if code:
+                print(f"[FAIL] {st.name}: {show(a).splitlines()[0]}\n      {out[:400]}")
+                return 1
+        again = settle(st.check)
+        print(f"[done] {st.name}" if again is None else f"[FAIL] {st.name}: still not true afterwards: {again}")
+        if again is not None:
+            return 1
+    return 1 if failed else 0
+
+
+# ---------------------------------------------------------------- cluster steps
+def node_names():
+    return sorted(n["node"] for n in pvesh("/nodes") or [])
+
+
+def zone_check(zone, kind, **want):
+    z = pvesh(f"/cluster/sdn/zones/{zone}")
+    if z is None:
+        return f"zone {zone} does not exist"
+    if z.get("type") != kind:
+        return f"zone {zone} is of type {z.get('type')}, not {kind}"
+    if "nodes" in want and sorted(z.get("nodes", "").split(",")) != sorted(want["nodes"]):
+        return f"zone {zone} covers {z.get('nodes')}, not all of {','.join(want['nodes'])}"
+    return None
+
+
+def mds_daemons():
+    """Names of every metadata server daemon in the cluster."""
+    code, out = sh("ceph", "mds", "metadata", "-f", "json")
+    try:
+        return sorted(m["name"] for m in json.loads(out)) if code == 0 else []
+    except (ValueError, KeyError, TypeError):
+        return []
+
+
+def active_mds(fs):
+    code, out = sh("ceph", "fs", "status", fs, "-f", "json")
+    try:
+        return code == 0 and any(m.get("state") == "active" for m in json.loads(out).get("mdsmap", []))
+    except ValueError:
+        return False
+
+
+def wait_active_mds(fs, seconds=90):
+    for _ in range(seconds // 3):
+        if active_mds(fs):
+            return 0, ""
+        time.sleep(3)
+    return 1, f"no active metadata server for {fs} after {seconds} s; is the metadata server running (pveceph mds create)?"
+
+
+def wanted_mds(nodes):
+    """How many metadata servers the cluster should have: one active and (MDS_COUNT 2) one standby, never more than nodes."""
+    return max(1, min(int(CONF["MDS_COUNT"]), len(nodes)))
+
+
+def cluster_steps():
+    c, nodes = CONF, node_names()
+    steps = []
+    def zone_actions():
+        z = c["STORAGE_ZONE"]
+        if pvesh(f"/cluster/sdn/zones/{z}"):
+            return [["pvesh", "set", f"/cluster/sdn/zones/{z}", "--nodes", ",".join(nodes)]]
+        return [["pvesh", "create", "/cluster/sdn/zones", "--zone", z, "--type", "simple", "--ipam", "pve", "--nodes", ",".join(nodes)]]
+
+    steps.append(Step(f"SDN zone {c['STORAGE_ZONE']} (Simple, all nodes)",
+                      lambda: zone_check(c["STORAGE_ZONE"], "simple", nodes=nodes), zone_actions))
+    steps.append(Step(f"SDN VNet {c['STORAGE_VNET']} (isolated ports, no subnet, no gateway)",
+                      lambda: None if pvesh(f"/cluster/sdn/vnets/{c['STORAGE_VNET']}") else "does not exist",
+                      lambda: [["pvesh", "create", "/cluster/sdn/vnets", "--vnet", c["STORAGE_VNET"], "--zone", c["STORAGE_ZONE"],
+                                "--alias", c["STORAGE_VNET"], "--isolate-ports", "1"]],
+                      note="then apply SDN: Datacenter > SDN > Apply, or: pvesh set /cluster/sdn"))
+    if c["CTR_ZONE"] and c["CTR_VLAN"]:
+        steps.append(Step(f"SDN VLAN zone {c['CTR_ZONE']} on {c['CTR_BRIDGE']} (all nodes)",
+                          lambda: zone_check(c["CTR_ZONE"], "vlan", nodes=nodes),
+                          lambda: [["pvesh", "create", "/cluster/sdn/zones", "--zone", c["CTR_ZONE"], "--type", "vlan",
+                                    "--bridge", c["CTR_BRIDGE"], "--ipam", "pve", "--nodes", ",".join(nodes)]],
+                          note=f"every node's uplink must carry VLAN {c['CTR_VLAN']} (switch port, and {c['CTR_BRIDGE']} VLAN aware)"))
+        steps.append(Step(f"SDN VNet {c['DEFAULT_VNET']} (VLAN {c['CTR_VLAN']})",
+                          lambda: None if pvesh(f"/cluster/sdn/vnets/{c['DEFAULT_VNET']}") else "does not exist",
+                          lambda: [["pvesh", "create", "/cluster/sdn/vnets", "--vnet", c["DEFAULT_VNET"], "--zone", c["CTR_ZONE"],
+                                    "--tag", c["CTR_VLAN"]]]))
+    fs, group = c["CEPHFS"], c["SUBVOLUME_GROUP"]
+
+    def pool_cmds(pool, pg):
+        cmds = [["ceph", "osd", "pool", "create", pool, pg], ["ceph", "osd", "pool", "set", pool, "size", c["POOL_SIZE"]]]
+        if c["CRUSH_RULE"]:
+            cmds.append(["ceph", "osd", "pool", "set", pool, "crush_rule", c["CRUSH_RULE"]])
+        return cmds + [["ceph", "osd", "pool", "application", "enable", pool, "cephfs"]]
+
+    def fs_exists():
+        code, out = sh("ceph", "fs", "ls", "-f", "json")
+        return code == 0 and any(f.get("name") == fs for f in json.loads(out or "[]"))
+
+    def pool_exists(pool):
+        return sh("ceph", "osd", "pool", "get", pool, "size")[0] == 0
+
+    steps.append(Step(f"CephFS {fs} and its two pools",
+                      lambda: None if fs_exists() else "does not exist",
+                      lambda: ([] if pool_exists(f"{fs}_metadata") else pool_cmds(f"{fs}_metadata", c["POOL_PG_METADATA"]))
+                      + ([] if pool_exists(f"{fs}_data") else pool_cmds(f"{fs}_data", c["POOL_PG_DATA"]))
+                      + [["ceph", "fs", "new", fs, f"{fs}_metadata", f"{fs}_data"]],
+                      note="No Proxmox storage entry is made, on purpose."))
+
+    node = socket.gethostname()
+    steps.append(Step(f"a metadata server is active for {fs} (the file system serves nothing without one)",
+                      lambda: None if active_mds(fs) else "none active",
+                      lambda: ([] if node in mds_daemons() else [["pveceph", "mds", "create"]])
+                      + [("call", lambda: wait_active_mds(fs), f"wait until a metadata server is active for {fs}")],
+                      note="made on this node; `pve-ctr-setup node` adds the standby on others"))
+
+    def standby_check():
+        want = min(1, max(0, len(mds_daemons()) - 1))
+        code, out = sh("ceph", "fs", "get", fs, "-f", "json")
+        try:
+            have = json.loads(out)["mdsmap"]["standby_count_wanted"]
+        except (ValueError, KeyError, TypeError):
+            return "cannot read standby_count_wanted"
+        return None if have == want else f"wants {have} standby, {len(mds_daemons())} metadata server(s) exist: Ceph would warn forever"
+
+    steps.append(Step(f"{fs}: standby wanted matches the metadata servers that exist",
+                      standby_check,
+                      lambda: [["ceph", "fs", "set", fs, "standby_count_wanted", str(min(1, max(0, len(mds_daemons()) - 1)))]],
+                      note="rerun after adding nodes: it goes back up to 1 once a second metadata server exists"))
+
+    def group_exists():
+        code, out = sh("ceph", "fs", "subvolumegroup", "ls", fs, "-f", "json")
+        return code == 0 and any(g.get("name") == group for g in json.loads(out or "[]"))
+
+    steps.append(Step(f"CephFS subvolume group {group} (the NFS export is /volumes/{group})",
+                      lambda: None if group_exists() else "does not exist",
+                      lambda: [["ceph", "fs", "subvolumegroup", "create", fs, group]]))
+    server = c["STORAGE_ADDRESS"].split("/")[0]
+    aliases = lambda: {a["name"]: a["cidr"] for a in pvesh("/cluster/firewall/aliases") or []}
+    steps.append(Step(f"datacenter firewall alias {c['NFS_ALIAS']} = {server}",
+                      lambda: None if aliases().get(c["NFS_ALIAS"]) == server else "missing or different",
+                      lambda: [["pvesh", "create", "/cluster/firewall/aliases", "--name", c["NFS_ALIAS"], "--cidr", server]]))
+
+    def group_rules(g):
+        return pvesh(f"/cluster/firewall/groups/{g}") or []
+
+    def has_group(g):
+        return any(x["group"] == g for x in pvesh("/cluster/firewall/groups") or [])
+
+    steps.append(Step(f"firewall group {c['STORAGE_GROUP']}: outbound TCP 2049 to {c['NFS_ALIAS']} only",
+                      lambda: None if any(r.get("dest") == f"dc/{c['NFS_ALIAS']}" and r.get("dport") == "2049"
+                                          for r in group_rules(c["STORAGE_GROUP"])) else "missing",
+                      lambda: ([] if has_group(c["STORAGE_GROUP"]) else [["pvesh", "create", "/cluster/firewall/groups", "--group", c["STORAGE_GROUP"]]])
+                      + [["pvesh", "create", f"/cluster/firewall/groups/{c['STORAGE_GROUP']}", "--type", "out", "--action", "ACCEPT",
+                          "--dest", f"dc/{c['NFS_ALIAS']}", "--proto", "tcp", "--dport", "2049", "--enable", "1"]]))
+    if c["DNS_SERVER"]:
+        def fw_group_actions():
+            cmds = [] if has_group(c["FW_GROUP"]) else [["pvesh", "create", "/cluster/firewall/groups", "--group", c["FW_GROUP"]]]
+            rules = [("ACCEPT", c["DNS_SERVER"], "DNS")] + [("DROP", d, None) for d in
+                                                            ("fe80::/10", "fc00::/7", "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12")]
+            # rules are made at position 0, so the last one made ends up first: make them in reverse order
+            for action, dest, macro in reversed(rules):
+                cmd = ["pvesh", "create", f"/cluster/firewall/groups/{c['FW_GROUP']}", "--type", "out", "--action", action,
+                       "--dest", dest, "--enable", "1"] + (["--macro", macro] if macro else [])
+                cmds.append(cmd)
+            return cmds
+        steps.append(Step(f"firewall group {c['FW_GROUP']}: DNS to {c['DNS_SERVER']}, nothing else private",
+                          lambda: None if any(r.get("action") == "DROP" and r.get("dest") == "10.0.0.0/8"
+                                              for r in group_rules(c["FW_GROUP"])) else "missing",
+                          fw_group_actions,
+                          note="then add rules for what your containers may reach and what may reach them (groups of your own)"))
+    else:
+        steps.append(Step(f"firewall group {c['FW_GROUP']}", lambda: None if has_group(c["FW_GROUP"]) else "does not exist",
+                          lambda: [], note="set DNS_SERVER in /etc/pve-ctr.conf to have it made, or make it yourself"))
+
+    ipset = c["CLIENT_IPSET"]
+    nets = []
+    for n in (x.strip() for x in c["CLIENT_NETWORKS"].split(",")):
+        if n:
+            try:
+                nets.append(str(ipaddress.ip_network(n, strict=False)))
+            except ValueError:
+                sys.exit(f"pve-ctr-setup: CLIENT_NETWORKS: '{n}' is not a network such as 198.51.100.0/24 or fd00:1234::/64")
+
+    def ipset_exists():
+        return any(s.get("name") == ipset for s in pvesh("/cluster/firewall/ipset") or [])
+
+    def ipset_missing():
+        have = set()
+        for e in pvesh(f"/cluster/firewall/ipset/{ipset}") or []:
+            try:
+                have.add(str(ipaddress.ip_network(e.get("cidr", ""), strict=False)))
+            except ValueError:
+                pass
+        return [n for n in nets if n not in have]
+
+    if nets:
+        steps.append(Step(f"datacenter firewall IP set {ipset}: {', '.join(nets)} (who may reach a container's exposed ports)",
+                          lambda: None if ipset_exists() and not ipset_missing()
+                          else ("does not exist" if not ipset_exists() else "missing: " + ", ".join(ipset_missing())),
+                          lambda: ([] if ipset_exists() else [["pvesh", "create", "/cluster/firewall/ipset", "--name", ipset,
+                                                              "--comment", "networks that may reach pve-ctr containers' exposed ports"]])
+                          + [["pvesh", "create", f"/cluster/firewall/ipset/{ipset}", "--cidr", n] for n in ipset_missing()],
+                          note="only adds networks; one you no longer want is removed by hand (Datacenter > Firewall > IPSet)"))
+    else:
+        steps.append(Step(f"datacenter firewall IP set {ipset} (who may reach a container's exposed ports)",
+                          lambda: None if ipset_exists() else "does not exist", lambda: [],
+                          note="set CLIENT_NETWORKS in /etc/pve-ctr.conf to have it made and filled, or make it yourself: "
+                               f"Datacenter > Firewall > IPSet > Create, name it {ipset}, then select it and Add each network"))
+
+    def cluster_rule(action):
+        return any(r.get("type") == "in" and r.get("action") == action and r.get("iface") == c["STORAGE_VNET"]
+                   for r in pvesh("/cluster/firewall/rules") or [])
+
+    steps.append(Step(f"datacenter firewall: from {c['STORAGE_VNET']} only NFS (act on nodes whose own firewall is on)",
+                      lambda: None if cluster_rule("ACCEPT") and cluster_rule("DROP") else "missing",
+                      lambda: ([] if cluster_rule("DROP") else [["pvesh", "create", "/cluster/firewall/rules", "--type", "in", "--action", "DROP",
+                                                                 "--iface", c["STORAGE_VNET"], "--enable", "1"]])
+                      + ([] if cluster_rule("ACCEPT") else [["pvesh", "create", "/cluster/firewall/rules", "--type", "in", "--action", "ACCEPT",
+                                                             "--iface", c["STORAGE_VNET"], "--proto", "tcp", "--dport", "2049", "--enable", "1",
+                                                             "--pos", "0"]])))
+    return steps
+
+
+# ---------------------------------------------------------------- node steps
+def ganesha_conf(node, key):
+    c = CONF
+    return f"""NFS_CORE_PARAM {{ Protocols = 4; Bind_addr = {c['STORAGE_ADDRESS'].split('/')[0]}; Enable_UDP = false;
+                 Enable_RQUOTA = false; Enable_NLM = false; }}
+NFSv4 {{ Minor_Versions = 0; Only_Numeric_Owners = true; }}
+LOG {{ Default_Log_Level = EVENT; }}
+EXPORT {{
+    Export_Id = 1; Path = "/volumes/{c['SUBVOLUME_GROUP']}"; Pseudo = "/{c['SUBVOLUME_GROUP']}";
+    Protocols = 4; Transports = TCP; SecType = sys;
+    Access_Type = None; Squash = No_Root_Squash;
+    CLIENT {{ Clients = {c['STORAGE_NET']}; Access_Type = RW; }}
+    FSAL {{ Name = CEPH; Filesystem = "{c['CEPHFS']}";
+           User_Id = "ganesha-{node}"; Secret_Access_Key = "{key}"; }}
+}}
+"""
+
+
+def install_ganesha():
+    """Debian starts a service as soon as its package is installed, here with an example config that listens on every
+    address. policy-rc.d denies that until the real config is written."""
+    policy = "/usr/sbin/policy-rc.d"
+    with open(policy, "w") as f:
+        f.write("#!/bin/sh\nexit 101\n")
+    os.chmod(policy, 0o755)
+    try:
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        r = subprocess.run(["apt-get", "install", "-y", "nfs-ganesha", "nfs-ganesha-ceph"], capture_output=True, text=True, env=env)
+        return r.returncode, (r.stdout + r.stderr)[-400:]
+    finally:
+        try:
+            os.unlink(policy)
+        except OSError:
+            pass
+
+
+def write_ganesha_conf(node):
+    code, key = sh("ceph", "auth", "get-key", f"client.ganesha-{node}")
+    if code:
+        return code, f"no key for client.ganesha-{node}: {key}"
+    if os.path.exists(GANESHA_CONF) and not os.path.exists(GANESHA_CONF + ".dist"):
+        shutil.copy2(GANESHA_CONF, GANESHA_CONF + ".dist")  # the packaged example
+    return perform(("write", GANESHA_CONF, ganesha_conf(node, key), 0o600))
+
+
+def listeners():
+    """Addresses something listens on at TCP 2049."""
+    return sorted({line.split()[3].rsplit(":", 1)[0].replace("[::ffff:", "").strip("[]")
+                   for line in sh("ss", "-ltn", "sport = :2049")[1].splitlines()[1:] if len(line.split()) > 3})
+
+
+def node_steps(mds, host_firewall):
+    c, node = CONF, socket.gethostname()
+    address, vnet = c["STORAGE_ADDRESS"], c["STORAGE_VNET"]
+    server = address.split("/")[0]
+    steps = []
+    iface_text = f"iface {vnet} inet static\n    address {address}\n"
+
+    def address_check():
+        if not os.path.isdir(f"/sys/class/net/{vnet}"):
+            return f"bridge {vnet} does not exist here: add this node to zone {c['STORAGE_ZONE']} and apply SDN first"
+        have_file = os.path.exists(INTERFACES_FILE) and open(INTERFACES_FILE).read() == iface_text
+        have_live = f"inet {address}" in sh("ip", "-4", "addr", "show", "dev", vnet)[1]
+        return None if have_file and have_live else "address missing in the file or on the bridge"
+
+    steps.append(Step(f"{address} on {vnet} (the NFS server address; every node has the same one on its own bridge)",
+                      address_check,
+                      lambda: [("write", INTERFACES_FILE, iface_text, 0o644)]
+                      + ([] if f"inet {address}" in sh("ip", "-4", "addr", "show", "dev", vnet)[1]
+                         else [["ip", "addr", "add", address, "dev", vnet]]),
+                      note="no ifreload: the address is added by hand and the file keeps it across reboots"))
+    if mds != "no":
+        nodes = node_names()
+        have_mds = lambda: node in mds_daemons() or (mds == "auto" and len(mds_daemons()) >= wanted_mds(nodes))
+        steps.append(Step(f"metadata server: {wanted_mds(nodes)} wanted in the cluster, {len(mds_daemons())} exist"
+                          f"{'; one is made here' if mds == 'yes' else ''}",
+                          lambda: None if have_mds() else "too few; one is made on this node",
+                          lambda: [["pveceph", "mds", "create"]]))
+    steps.append(Step("packages nfs-ganesha and nfs-ganesha-ceph (not started by the install)",
+                      lambda: None if sh("dpkg", "-s", "nfs-ganesha-ceph")[0] == 0 else "not installed",
+                      lambda: [("call", install_ganesha, "apt-get install -y nfs-ganesha nfs-ganesha-ceph  (with /usr/sbin/policy-rc.d refusing starts)")]))
+    steps.append(Step(f"Ceph key client.ganesha-{node}, limited to /volumes/{c['SUBVOLUME_GROUP']} of {c['CEPHFS']}",
+                      lambda: None if sh("ceph", "auth", "get", f"client.ganesha-{node}")[0] == 0 else "missing",
+                      lambda: [["ceph", "fs", "authorize", c["CEPHFS"], f"client.ganesha-{node}", f"/volumes/{c['SUBVOLUME_GROUP']}", "rw"]]))
+
+    def conf_check():
+        try:
+            text = open(GANESHA_CONF).read()
+        except OSError:
+            return "no config"
+        ok = f'User_Id = "ganesha-{node}"' in text and f"Bind_addr = {server}" in text and \
+            f'Filesystem = "{c["CEPHFS"]}"' in text and (os.stat(GANESHA_CONF).st_mode & 0o777) == 0o600
+        return None if ok else "config differs (user, bind address, file system or mode)"
+
+    steps.append(Step(f"{GANESHA_CONF}: bound to {server} only, NFS 4.0, clients {c['STORAGE_NET']}, mode 600 (holds the key)",
+                      conf_check,
+                      lambda: [("call", lambda: write_ganesha_conf(node), f"write {GANESHA_CONF} (key read with ceph auth get-key, never shown)")]))
+
+    def service_check():
+        if sh("systemctl", "is-active", "nfs-ganesha")[1] != "active" or sh("systemctl", "is-enabled", "nfs-ganesha")[1] != "enabled":
+            return "not running and enabled"
+        got = listeners()
+        return None if got == [server] else f"listens on {got or 'nothing'}, not only on {server}"
+
+    steps.append(Step("service nfs-ganesha enabled, listening on the storage address only",
+                      service_check, lambda: [["systemctl", "enable", "--now", "nfs-ganesha"]]))
+
+    def boot_check():
+        missing = [f for f in BOOT_FILES if not os.path.exists(f"{BOOT_DIR}/{f}")]
+        return f"missing in {BOOT_DIR}: {' '.join(missing)}" if missing else None
+
+    steps.append(Step("guest kernel and init in the template directory",
+                      boot_check,
+                      lambda: [["install", "-d", BOOT_DIR]] + [["install", "-m", "644", f"{BOOT_SOURCE}/{f}", f"{BOOT_DIR}/{f}"] for f in BOOT_FILES]
+                      if all(os.path.exists(f"{BOOT_SOURCE}/{f}") for f in BOOT_FILES) else [],
+                      note=f"the package ships them in {BOOT_SOURCE} when it was built with them; otherwise copy them from another node"))
+    if host_firewall:
+        opts = lambda: pvesh(f"/nodes/{node}/firewall/options") or {}
+        steps.append(Step(f"host firewall on (the datacenter rules then limit {vnet} to NFS)",
+                          lambda: None if opts().get("enable") == 1 else "off",
+                          lambda: [["systemd-run", f"--unit={GUARD_UNIT}", "--on-active=10min", "pvesh", "set", f"/nodes/{node}/firewall/options", "--enable", "0"],
+                                   ["pvesh", "set", f"/nodes/{node}/firewall/options", "--enable", "1"]],
+                          note="it switches itself off again in 10 minutes. Check new SSH, port 8006 and quorum, then: pve-ctr-setup confirm-firewall"))
+    return steps
+
+
+def main():
+    p = ctrconf.PagedParser(prog="pve-ctr-setup", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--set", action="append", default=[], metavar="KEY=value",
+                   help="override a setting for this run (repeatable); `pve-ctr-setup config` lists them")
+    sub = p.add_subparsers(dest="action", required=True)
+    sub.add_parser("config", help="every setting, its value and where the value comes from")
+    sub.add_parser("status")
+    for name in ("cluster", "node"):
+        s = sub.add_parser(name)
+        s.add_argument("--apply", action="store_true")
+        if name == "node":
+            g = s.add_mutually_exclusive_group()
+            g.add_argument("--mds", action="store_true", help="always make a metadata server on this node")
+            g.add_argument("--no-mds", action="store_true", help="never make one here (default: make one while the cluster has too few)")
+            s.add_argument("--host-firewall", action="store_true")
+    sub.add_parser("confirm-firewall")
+    opts = p.parse_args()
+    flags = {}
+    for item in opts.set:
+        key, sep, value = item.partition("=")
+        if not sep or key not in ctrconf.BY_KEY:
+            sys.exit(f"pve-ctr-setup: --set {item!r}: expected KEY=value with KEY one of: {', '.join(ctrconf.BY_KEY)}")
+        flags[key] = value
+    values, sources = load_config(flags)
+    if opts.action == "config":
+        print(ctrconf.describe(values, sources, "pve-ctr-setup"))
+        sys.exit(0)
+    if os.geteuid() != 0:
+        sys.exit("pve-ctr-setup: must run as root")
+    if opts.action == "confirm-firewall":
+        code, out = sh("systemctl", "stop", f"{GUARD_UNIT}.timer")
+        print("revert cancelled; the host firewall stays on" if code == 0 else f"nothing to cancel ({out})")
+        sys.exit(0)
+    if opts.action == "status":
+        rc = run_steps(cluster_steps(), False)
+        print()
+        sys.exit(max(rc, run_steps(node_steps("auto", True), False)))
+    if opts.action == "cluster":
+        sys.exit(run_steps(cluster_steps(), opts.apply))
+    rc = run_steps(node_steps("yes" if opts.mds else "no" if opts.no_mds else "auto", opts.host_firewall), opts.apply)
+    if not opts.apply and rc:
+        print("\nnothing was changed; add --apply to do it")
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()

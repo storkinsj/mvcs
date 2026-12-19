@@ -1,0 +1,16 @@
+#!/bin/sh
+# Must never fail: a non-zero exit here would leave dpkg (and qemu-server's upgrade) half done.
+case "$1" in
+    configure)
+        # first install: a person is at the keyboard and applies next, so do not page
+        [ -n "${2:-}" ] || export PVE_MICROVM_NO_NOTIFY=1
+        /usr/sbin/pve-microvm apply || true
+        # the watchers: folder size limit and folders without a VM (both need only a working `ceph` and do nothing without folders)
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable --now pve-ctr-quota.timer pve-ctr-orphans.timer pve-ctr-vlanguard.timer >/dev/null 2>&1 || true
+        # the console collector behind `pve-ctr logs`; an upgrade restarts it so it runs the new code
+        systemctl enable pve-ctr-logd.service >/dev/null 2>&1 || true
+        systemctl restart pve-ctr-logd.service >/dev/null 2>&1 || true ;;
+    triggered) /usr/sbin/pve-microvm apply || true ;; # qemu-server changed: page if it cannot be patched
+esac
+exit 0

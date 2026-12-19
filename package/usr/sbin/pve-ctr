@@ -1,0 +1,1836 @@
+#!/usr/bin/python3
+"""Create a container microVM from an OCI image.
+
+    pve-ctr create <vmid> <image reference> [options]     on a PVE node, as root
+    pve-ctr check [vmid]                                  containment: PASS/FAIL per container VM
+    pve-ctr build <oci archive> <outdir> [options]        only build the disks (anywhere, as root)
+    pve-ctr quota [--alert] [--test-notify [SEVERITY]]    how full each folder on this node is; --alert pages at 90%
+    pve-ctr create ... [--expose PORT [--from IPSET|NETWORK]]  open a port, to the networks in the CLIENT_IPSET IP set unless --from says
+    pve-ctr update <vmid> --expose PORT|none [--from ...]  change the ports a container accepts (firewall only; no restart)
+    pve-ctr create ... [--node NAME] [--dry-run]          start on START_NODE (the least capable CPU), else the most free memory; --node overrides
+    pve-ctr move <vmid> <node> [--dry-run]                stop it, move it offline, start it there (a container is never live-migrated)
+    pve-ctr update <vmid> [--image REF] [--force]         pull the image again and swap the root disk (the VM restarts)
+    pve-ctr update <vmid> --ip ADDR/BITS,GATEWAY[,DNS]    a fixed address inside the container instead of DHCP (restarts it once)
+    pve-ctr rollback <vmid>                               swap back to the root disk the last update replaced
+    pve-ctr create ... [--restart on-failure|always]      start over when the container stops by itself (update <vmid> --restart changes it)
+    pve-ctr ls [--node NODE] [--json]                     every container: node, status, image, address, exposed ports
+    pve-ctr logs <vmid> [-f] [-n N] [--since TIME]        what the container wrote to its console (kept by the pve-ctr-logd service)
+
+With --nfs the volumes live on an NFS server instead of a data disk. The VM gets a second card on
+the storage VNet that the container itself cannot see. The folder is a CephFS subvolume made here, on
+the node, with a size limit (--quota, default 32 GiB); the container cannot change that limit.
+"""
+import argparse
+import base64
+import contextlib
+import datetime
+import glob
+import ipaddress
+import json
+import os
+import posixpath
+import re
+import secrets
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+
+KERNEL_DIR = "/var/lib/vz/template/qemu"
+KERNEL = f"{KERNEL_DIR}/vmlinuz-slim"
+INITRD = f"{KERNEL_DIR}/ctr-init.gz"
+PULL_STORAGE = "local"
+WORK_DIR = "/var/tmp"
+FW_GROUP = "ctr-default"
+STORAGE_GROUP = "ctr-nfs"  # lets the storage card reach the NFS server, and nothing else
+STORAGE_VNET = "ctrstor"
+CEPHFS = "ctrfs"  # the filesystem behind the NFS server; one subvolume per container folder
+SUBVOLUME_GROUP = "ctr"  # the NFS export's path in CephFS is /volumes/ctr
+DEFAULT_QUOTA_GIB = 32
+NODE_CONFIGS = "/etc/pve/nodes"
+NEEDS = ("skopeo", "umoci", "mke2fs")
+QUOTA_STATE = "/run/pve-ctr-quota"  # one file per VM: "ok|bad TIMESTAMP"
+QUOTA_MUTE = "/etc/pve/ctr-quota.mute"  # touch to silence alerts during planned work, rm to re-arm
+QUOTA_REMIND_MIN = 30
+VLAN_STATE = "/run/pve-ctr-vlanguard"  # one file per guest NIC: "bad TIMESTAMP"
+VLAN_MUTE = "/etc/pve/ctr-vlanguard.mute"  # touch to silence during planned work, rm to re-arm
+VLAN_REMIND_H = 6
+VLAN_GUARD_ALLOW = ""  # set by apply_settings
+ORPHAN_STATE = "/etc/pve/ctr-orphans.json"  # shared by all nodes: {folder: {"first": ts, "alerted": ts}}
+ORPHAN_GRACE_H = 24  # a folder is made before its VM, and a VM may be rebuilt: give it this long
+ORPHAN_REMIND_DAYS = 7
+TEMPLATE_DIR = "/etc/pve/notification-templates/default"
+DEFAULT_VNET = "ctrnet"  # the VNet containers attach to
+
+
+sys.path.insert(0, os.environ.get("PVE_CTR_LIB", "/usr/lib/pve-microvm"))
+import ctrconf  # noqa: E402  (settings: flag > environment > /etc/pve-ctr.conf > default; `pve-ctr config` shows them)
+
+SETTING_KEYS = ("CEPHFS", "SUBVOLUME_GROUP", "STORAGE_VNET", "DEFAULT_VNET", "FW_GROUP", "STORAGE_GROUP", "DEFAULT_QUOTA_GIB",
+                "VLAN_GUARD_ALLOW", "STORAGE_ADDRESS", "STORAGE_NET", "NODE_EXCLUDE", "START_NODE", "CLIENT_IPSET", "CPU_TYPE")
+
+
+def apply_settings(flags=None):
+    """Set the module's names from flag, environment, file or default; returns (values, where each came from)."""
+    try:
+        values, sources = ctrconf.resolve(flags)
+    except ctrconf.ConfigError as e:
+        sys.exit(f"pve-ctr: {e}")
+    for key in SETTING_KEYS:
+        globals()[key] = values[key]
+    return values, sources
+
+
+apply_settings()
+
+
+PagedParser = ctrconf.PagedParser  # help in a pager when longer than the terminal
+
+
+def die(msg):
+    sys.exit(f"pve-ctr: {msg}")
+
+
+def run(*cmd, **kw):
+    return subprocess.run(cmd, check=True, **kw)
+
+
+def output(*cmd):
+    return run(*cmd, capture_output=True, text=True).stdout
+
+
+def hostname_ok(name):
+    return re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", name)
+
+
+def merge_env(image_env, extra):
+    env = dict(kv.split("=", 1) for kv in image_env if "=" in kv)
+    for kv in extra:
+        if "=" not in kv:
+            die(f"--env needs NAME=value, got {kv!r}")
+        k, v = kv.split("=", 1)
+        env[k] = v
+    return [f"{k}={v}" for k, v in env.items()]
+
+
+def container_config(image, opts):
+    c = image.get("config") or {}
+    args = list(c.get("Entrypoint") or []) + (opts.cmd or list(c.get("Cmd") or []))
+    if not args:
+        die("image has neither Entrypoint nor Cmd; give one after --")
+    # Nothing is kept unless asked for: the image's declared volumes are only reported.
+    volumes = sorted({container_path(v) for v in opts.volume})
+    config = {
+        "args": args,
+        "env": merge_env(c.get("Env") or [], opts.env),
+        "workdir": c.get("WorkingDir") or "/",
+        "user": c.get("User") or "",
+        "volumes": volumes,
+        "hostname": opts.name,
+        "stop_signal": c.get("StopSignal") or "SIGTERM",
+        "stop_timeout": opts.stop_timeout,
+        "overrides": {"env": list(opts.env), "cmd": list(opts.cmd or [])},  # what was asked for, so `update` can redo it
+        "restart": getattr(opts, "restart", None) or "no",
+    }
+    if getattr(opts, "restart_delay", None):
+        config["restart_delay"] = opts.restart_delay
+    storage = storage_config(opts)
+    if storage:
+        config["storage"] = storage
+    return config
+
+
+def new_mac():
+    return "BC:24:11:" + ":".join(f"{b:02X}" for b in secrets.token_bytes(3))
+
+
+def storage_config(opts):
+    """The `storage` entry for ctr-init, or None for a data disk. Fails on inconsistent options."""
+    if not opts.nfs:
+        if opts.storage_ip or opts.folder or opts.quota is not None:
+            die("--storage-ip, --folder and --quota only mean something with --nfs")
+        return None
+    if opts.quota is not None and opts.quota < 1:
+        die("--quota is a whole number of GiB, at least 1")
+    if not opts.volume:
+        die("--nfs needs at least one --volume")
+    m = re.fullmatch(r"([0-9.]+):(/[A-Za-z0-9._/-]*)", opts.nfs)
+    if not m:
+        die("--nfs is SERVER_ADDRESS:/EXPORT")
+    try:
+        server = ipaddress.IPv4Address(m[1])
+        ours = ipaddress.IPv4Interface(opts.storage_ip or "")
+    except ValueError:
+        die("--nfs needs an IPv4 server and --storage-ip ADDRESS/BITS")
+    if "/" not in opts.storage_ip or server not in ours.network or server == ours.ip:
+        die(f"--storage-ip must be ADDRESS/BITS on the same network as the server {server}, and not the server")
+    if ".." in m[2].split("/"):
+        die("--nfs export path must not contain '..'")
+    export = posixpath.normpath("/" + m[2].lstrip("/"))  # one spelling per export
+    vmid = getattr(opts, "vmid", None)
+    folder = opts.folder or (f"{vmid}-{opts.name}" if vmid else opts.name)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", folder):
+        die("--folder is one directory name: letters, digits, '.', '_' and '-'")
+    if not opts.storage_mac:
+        opts.storage_mac = new_mac()  # kept, so that later calls describe the same card
+    entry = {"mac": opts.storage_mac, "address": str(ours), "server": str(server), "export": export,
+             "folder": folder, "version": opts.nfs_version}
+    if getattr(opts, "storage_subpath", None):  # set by create once the host has made the folder
+        entry["subpath"] = opts.storage_subpath
+        entry["cephfs"], entry["subvolume_group"] = CEPHFS, SUBVOLUME_GROUP  # destroy and the alerts use these, not today's defaults
+    return entry
+
+
+def ceph_fs(*args, check=True):
+    r = subprocess.run(["ceph", "fs", *args], capture_output=True, text=True)
+    if check and r.returncode:
+        die(f"ceph fs {' '.join(args[:2])} failed: {r.stderr.strip() or r.stdout.strip()}")
+    return r
+
+
+@contextlib.contextmanager
+def on_fs(storage):
+    """Use the CephFS and subvolume group a container was made with (today's settings for older ones)."""
+    global CEPHFS, SUBVOLUME_GROUP
+    saved = CEPHFS, SUBVOLUME_GROUP
+    CEPHFS, SUBVOLUME_GROUP = storage.get("cephfs", CEPHFS), storage.get("subvolume_group", SUBVOLUME_GROUP)
+    try:
+        yield
+    finally:
+        CEPHFS, SUBVOLUME_GROUP = saved
+
+
+def folder_quota(folder):
+    """Size limit in bytes of the subvolume `folder`: None if it does not exist, 0 if it has none."""
+    r = ceph_fs("subvolume", "info", CEPHFS, folder, "--group_name", SUBVOLUME_GROUP, check=False)
+    if r.returncode:
+        if "ENOENT" in r.stderr or "does not exist" in r.stderr:
+            return None
+        die(f"cannot read subvolume '{folder}': {r.stderr.strip()}")
+    quota = json.loads(r.stdout).get("bytes_quota")
+    return quota if isinstance(quota, int) else 0
+
+
+def provision_folder(storage, quota_gib):
+    """Make the folder a CephFS subvolume with a size limit. Returns (subpath, created)."""
+    folder = storage["folder"]
+    ceph_fs("subvolumegroup", "create", CEPHFS, SUBVOLUME_GROUP)  # no change if it exists
+    quota, created = folder_quota(folder), False
+    if quota is None:
+        gib = DEFAULT_QUOTA_GIB if quota_gib is None else quota_gib
+        ceph_fs("subvolume", "create", CEPHFS, folder, "--group_name", SUBVOLUME_GROUP,
+                "--size", str(gib * 2**30), "--mode", "0700")
+        created = True
+    elif quota == 0:
+        die(f"subvolume '{folder}' exists without a size limit; remove it or set one:"
+            f" ceph fs subvolume resize {CEPHFS} {folder} BYTES --group_name {SUBVOLUME_GROUP}")
+    path = ceph_fs("subvolume", "getpath", CEPHFS, folder, "--group_name", SUBVOLUME_GROUP).stdout.strip()
+    prefix = f"/volumes/{SUBVOLUME_GROUP}/"
+    sub = path[len(prefix):]
+    if not path.startswith(prefix) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*/[0-9a-f-]+", sub):
+        if created:
+            ceph_fs("subvolume", "rm", CEPHFS, folder, "--group_name", SUBVOLUME_GROUP, check=False)
+        die(f"unexpected subvolume path {path!r}")
+    return sub, created
+
+
+def config_of(vm_config_text):
+    """What pve-ctr stored in a VM it made (the VM's config text carries it), or None for any other VM."""
+    m = re.search(r"name=opt/ctr/config,string=([A-Za-z0-9+/=]+)", vm_config_text)
+    try:
+        cfg = json.loads(base64.b64decode(m[1])) if m else None
+    except ValueError:
+        return None
+    return cfg if isinstance(cfg, dict) else None
+
+
+def storage_of(vm_config_text):
+    """The storage entry in a VM's config text, or None (no folder, or not made by pve-ctr)."""
+    return (config_of(vm_config_text) or {}).get("storage")
+
+
+def storage_conflicts(storage):
+    """Other VMs in the cluster already using this folder or this storage address."""
+    bad = []
+    for path in glob.glob(f"{NODE_CONFIGS}/*/qemu-server/*.conf"):
+        with open(path) as f:
+            other = storage_of(f.read())
+        if not other:
+            continue
+        vm, address = os.path.basename(path)[:-5], storage["address"].split("/")[0]
+        # whatever the export is called: an NFSv4 pseudo path and the real path can be the same place
+        if all(other.get(k) == storage[k] for k in ("server", "folder")):
+            bad.append(f"VM {vm} already uses folder '{storage['folder']}' on that server;"
+                       " two writers would corrupt it")
+        if other.get("address", "").split("/")[0] == address:
+            bad.append(f"VM {vm} already has storage address {address}")
+    return bad
+
+
+def storage_addresses_in_use():
+    used = set()
+    for path in glob.glob(f"{NODE_CONFIGS}/*/qemu-server/*.conf"):
+        with open(path) as f:
+            other = storage_of(f.read())
+        if other and other.get("address"):
+            used.add(other["address"].split("/")[0])
+    return used
+
+
+def autofill_storage(opts):
+    """Volumes live in a folder on the cluster's own NFS server unless a data disk (--data-size) or another server (--nfs) was asked
+    for: the server comes from STORAGE_ADDRESS, the export from SUBVOLUME_GROUP, and the VM's address is the first free one of
+    STORAGE_NET (from .10 up). Says what it chose."""
+    if not opts.volume or opts.nfs or getattr(opts, "data_disk", False):
+        return
+    try:
+        server = ipaddress.IPv4Interface(STORAGE_ADDRESS)
+        network = ipaddress.IPv4Network(STORAGE_NET)
+    except ValueError:
+        die(f"STORAGE_ADDRESS ({STORAGE_ADDRESS}) and STORAGE_NET ({STORAGE_NET}) must be IPv4 address/prefix; see `pve-ctr config`")
+    opts.nfs = f"{server.ip}:/{SUBVOLUME_GROUP}"
+    note = f"storage: {opts.nfs} (the cluster's NFS server)"
+    if not opts.storage_ip:
+        taken = storage_addresses_in_use() | {str(server.ip)}
+        free = next((h for h in list(network.hosts())[9:] if str(h) not in taken), None)
+        if not free:
+            die(f"no free storage address left in {network}")
+        opts.storage_ip = f"{free}/{network.prefixlen}"
+        note += f", address {opts.storage_ip}"
+    print(note)
+
+
+RESERVE_MIB = 2048  # memory a node keeps free for the host (Ceph daemons, caches) when a container is placed
+READY_SCRIPT = ("pve-microvm status | grep -q '^state: applied' || { echo 'the microvm patch is not applied'; exit 1; }; "
+                f"test -f {KERNEL} -a -f {INITRD} || {{ echo 'the guest kernel or init is missing'; exit 1; }}; ")
+GANESHA_SCRIPT = "systemctl is-active --quiet nfs-ganesha || { echo 'the NFS server (nfs-ganesha) is not running'; exit 1; }; "
+
+
+def cluster_state():
+    """(nodes by name, VMs) as the cluster reports them."""
+    nodes = {n["node"]: n for n in pvesh_json("/cluster/resources", type="node") or []}
+    return nodes, pvesh_json("/cluster/resources", type="vm") or []
+
+
+def node_ready(node, need_storage):
+    """None if the node can run a container (patch applied, guest kernel there, NFS server up), else why not."""
+    script = READY_SCRIPT + (GANESHA_SCRIPT if need_storage else "")
+    cmd = ["sh", "-c", script] if node == socket.gethostname() else \
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", node, script]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return "did not answer in time"
+    if r.returncode == 0:
+        return None
+    return (r.stdout.strip() or r.stderr.strip() or "cannot be reached")[:120]
+
+
+def rank_nodes(nodes, vms, exclude, memory_mib, ready):
+    """[(node, free MiB, containers, reason it is out or None)], usable nodes first: most free memory, then fewest containers.
+    Free memory is what the node has left after the larger of its real use and the memory promised to its running VMs."""
+    rows = []
+    for name, n in sorted(nodes.items()):
+        mine = [v for v in vms if v.get("node") == name]
+        promised = sum(v.get("maxmem", 0) for v in mine if v.get("status") == "running")
+        free = (n.get("maxmem", 0) - max(n.get("mem", 0), promised)) // 2**20
+        count = sum(1 for v in mine if "ctr" in (v.get("tags") or "").split(";"))
+        if n.get("status") != "online":
+            why = "offline"
+        elif name in exclude:
+            why = "excluded (NODE_EXCLUDE)"
+        elif free < memory_mib + RESERVE_MIB:
+            why = f"only {free} MiB free"
+        else:
+            why = ready(name)
+        rows.append((name, free, count, why))
+    rows.sort(key=lambda r: (r[3] is not None, -r[1], r[2], r[0]))
+    return rows
+
+
+def choose_node(opts, need_storage):
+    """The node to create on: --node, or the best usable one. Says what it chose and why."""
+    nodes, vms = cluster_state()
+    exclude = {x.strip() for x in NODE_EXCLUDE.split(",") if x.strip()}
+    if getattr(opts, "node", None):
+        if opts.node not in nodes:
+            die(f"no node {opts.node} in this cluster ({', '.join(sorted(nodes))})")
+        why = None if nodes[opts.node].get("status") == "online" else "offline"
+        why = why or node_ready(opts.node, need_storage)
+        if why:
+            die(f"cannot create on {opts.node}: {why}")
+        print(f"node: {opts.node} (asked for)")
+        return opts.node
+    rows = rank_nodes(nodes, vms, exclude, opts.memory, lambda n: node_ready(n, need_storage))
+    usable = [r for r in rows if r[3] is None]
+    table = "\n".join(f"  {r[0]}: " + (f"{r[1]} MiB free, {r[2]} containers" if r[3] is None else f"out: {r[3]}") for r in rows)
+    if START_NODE:
+        row = next((r for r in rows if r[0] == START_NODE), None)
+        if row and row[3] is None:
+            print(f"node: {START_NODE} (START_NODE: containers start on the least capable CPU so they can move to every other node;"
+                  f" {row[1]} MiB free, {row[2]} containers)")
+            if getattr(opts, "dry_run", False):
+                print(table)
+            return START_NODE
+        print(f"warning: START_NODE {START_NODE} cannot take this container ({row[3] if row else 'no such node'})"
+              + ("; a `host` CPU started on a more capable node cannot move live to the weaker ones" if cpu_type(opts) == "host" else ""))
+    if not usable:
+        die("no node can take this container:\n" + table)
+    best = usable[0]
+    print(f"node: {best[0]} (the most free memory: {best[1]} MiB free, {best[2]} containers)")
+    if getattr(opts, "dry_run", False):
+        print(table)
+    return best[0]
+
+
+def container_path(path):
+    p = os.path.normpath(path)
+    if not p.startswith("/") or p.startswith("//") or p == "/":
+        die(f"bad container path {path!r}")
+    return p
+
+
+def tree_size(root):
+    size = files = 0
+    for dirpath, dirs, names in os.walk(root):
+        for n in dirs + names:
+            st = os.lstat(os.path.join(dirpath, n))
+            size += (st.st_size + 4095) // 4096 * 4096
+            files += 1
+    return size, files
+
+
+def make_root_image(rootfs, path):
+    """Read-only root disk: erofs when the tools are there, else ext4 without a journal."""
+    if shutil.which("mkfs.erofs"):
+        run("mkfs.erofs", "--quiet", path, rootfs)
+        return
+    size, files = tree_size(rootfs)
+    mib = size * 12 // 10 // 2**20 + 64
+    run("mke2fs", "-q", "-F", "-t", "ext4", "-O", "^has_journal", "-m", "0",
+        "-N", str(files * 11 // 10 + 1024), "-d", rootfs, path, f"{mib}M")
+
+
+def make_data_image(path, gib):
+    run("mke2fs", "-q", "-F", "-t", "ext4", "-m", "0", "-L", "ctr-data", path, f"{gib}G")
+
+
+def build(archive, outdir, opts):
+    """Write root.img (and data.img) from an OCI archive; return the build description."""
+    layout, bundle = f"{outdir}/oci", f"{outdir}/bundle"
+    run("skopeo", "copy", "--quiet", f"oci-archive:{archive}", f"oci:{layout}:latest")
+    image = json.loads(output("skopeo", "inspect", "--config", f"oci:{layout}:latest"))
+    if image.get("architecture") != "amd64":
+        die(f"image is {image.get('architecture')}, need amd64")
+    config = container_config(image, opts)
+    with open(f"{layout}/index.json") as f:
+        digest = json.load(f)["manifests"][0]["digest"]
+    # the image is untrusted: it is unpacked and copied into a filesystem, never executed here
+    run("umoci", "unpack", "--image", f"{layout}:latest", bundle, stdout=subprocess.DEVNULL)
+    make_root_image(f"{bundle}/rootfs", f"{outdir}/root.img")
+    shutil.rmtree(bundle)
+    shutil.rmtree(layout)
+    data = bool(config["volumes"]) and "storage" not in config and not getattr(opts, "keep_data", False)
+    if data:
+        make_data_image(f"{outdir}/data.img", opts.data_size)
+    declared = sorted(os.path.normpath(v) for v in (image.get("config") or {}).get("Volumes") or {})
+    unkept = [v for v in declared if v not in config["volumes"]]
+    if unkept:
+        print(f"note: the image declares {', '.join(unkept)} as volumes. They are NOT persisted: writes"
+              " go to RAM and are lost on restart. Use --volume to keep them.")
+    result = {"digest": digest, "config": config, "data": data}
+    with open(f"{outdir}/build.json", "w") as f:
+        json.dump(result, f, indent=1)
+    return result
+
+
+def kernel_cmdline(opts):
+    if opts.ip == "dhcp":
+        # with a storage card as well, name the card to configure: net0 is eth0 in the guest
+        ip = "ip=:::::eth0:dhcp" if opts.nfs else "ip=dhcp"
+    else:
+        m = re.fullmatch(r"(\d+\.\d+\.\d+\.\d+)/(\d+),(\d+\.\d+\.\d+\.\d+)(?:,(\d+\.\d+\.\d+\.\d+))?", opts.ip)
+        if not m or not 0 < int(m[2]) <= 32:
+            die("--ip is 'dhcp' or ADDRESS/BITS,GATEWAY[,DNS]")
+        mask = socket.inet_ntoa(((0xFFFFFFFF << (32 - int(m[2]))) & 0xFFFFFFFF).to_bytes(4, "big"))
+        ip = f"ip={m[1]}::{m[3]}:{mask}:{opts.name}:eth0:off:{m[4] or m[3]}"
+    return f"console=ttyS0 {ip} panic=-1 quiet"
+
+
+def vm_args(config, cmdline):
+    blob = base64.b64encode(json.dumps(config, separators=(",", ":")).encode()).decode()
+    return (f"-kernel {KERNEL} -initrd {INITRD} -append '{cmdline}' "
+            f"-fw_cfg name=opt/ctr/config,string={blob}")
+
+
+def pull(reference, vmid):
+    name = f"ctr-{vmid}-{int(time.time())}"
+    run("pvesh", "create", f"/nodes/{socket.gethostname()}/storage/{PULL_STORAGE}/oci-registry-pull",
+        "--reference", reference, "--filename", name)
+    return output("pvesm", "path", f"{PULL_STORAGE}:vztmpl/{name}.tar").strip()
+
+
+PVESH_SEEN = {}  # each lookup takes about a second, and a run of this tool changes none of them
+
+
+def pvesh_json(*path, **params):
+    cmd = ["pvesh", "get", *path, "--output-format", "json"]
+    for k, v in params.items():
+        cmd += [f"--{k}", str(v)]
+    if tuple(cmd) not in PVESH_SEEN:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode:
+            die(f"{' '.join(cmd[:3])} failed: {r.stderr.strip()}")
+        PVESH_SEEN[tuple(cmd)] = r.stdout
+    return json.loads(PVESH_SEEN[tuple(cmd)] or "null")
+
+
+def group_names():
+    return {g["group"] for g in pvesh_json("/cluster/firewall/groups") or []}
+
+
+def network_problems(vnet, node, groups=()):
+    """Reasons a container on this VNet would not be contained as defined (empty = fine)."""
+    bad = []
+    vnets = {v["vnet"]: v for v in pvesh_json("/cluster/sdn/vnets", pending=1) or []}
+    v = vnets.get(vnet)
+    if not v:
+        return [f"'{vnet}' is not an SDN VNet (pvesh get /cluster/sdn/vnets)"]
+    if v.get("state"):
+        bad.append(f"SDN has unapplied changes to VNet '{vnet}' (state: {v['state']}); apply SDN first")
+    zone = pvesh_json(f"/cluster/sdn/zones/{v['zone']}") if v.get("zone") else {}
+    nodes = [n for n in (zone.get("nodes") or "").split(",") if n]
+    if nodes and node not in nodes:
+        bad.append(f"zone '{v.get('zone')}' of VNet '{vnet}' does not include {node}")
+    if not (pvesh_json("/cluster/firewall/options") or {}).get("enable"):
+        bad.append("the datacenter firewall is disabled, so no VM firewall is enforced (Datacenter > Firewall > Options > Firewall: Yes)")
+    if not (pvesh_json(f"/nodes/{node}/firewall/options") or {}).get("enable"):
+        bad.append(f"the firewall of node {node} is off, so the datacenter rules that protect the host from the storage network"
+                   f" are not enforced there (Node {node} > Firewall > Options > Firewall: Yes)")
+    existing = group_names()
+    for g in dict.fromkeys((FW_GROUP, *groups)):
+        if g not in existing:
+            bad.append(f"security group '{g}' does not exist (Datacenter > Firewall > Security Group > Create, name it {g},"
+                       " then select it and Add its rules)")
+    return bad
+
+
+def storage_problems(vnet, node, server):
+    """Reasons the storage network or its security group are wider than storage needs."""
+    bad = network_problems(vnet, node, (STORAGE_GROUP,))
+    if any("is not an SDN VNet" in p for p in bad):
+        return bad
+    if any(s.get("gateway") for s in pvesh_json(f"/cluster/sdn/vnets/{vnet}/subnets") or []):
+        bad.append(f"storage VNet '{vnet}' has a gateway; it must lead nowhere")
+    if STORAGE_GROUP not in group_names():
+        return bad
+    reaches = []
+    for r in pvesh_json(f"/cluster/firewall/groups/{STORAGE_GROUP}") or []:
+        if not r.get("enable") or r.get("action") != "ACCEPT":
+            continue
+        if r.get("type") == "out" and r.get("proto") == "tcp" and r.get("dport") == "2049" and r.get("dest"):
+            reaches.append(r["dest"])
+        else:
+            bad.append(f"group {STORAGE_GROUP} may only accept outbound TCP 2049 to the NFS server;"
+                       f" rule {r.get('pos')} allows more")
+    if not reaches:
+        bad.append(f"group {STORAGE_GROUP} has no rule accepting outbound TCP 2049 to the NFS server")
+        return bad
+    try:  # aliases and IP sets are left to PVE; plain addresses can be compared
+        nets = [ipaddress.ip_network(d, strict=False) for d in reaches]
+    except ValueError:
+        return bad
+    if not any(ipaddress.ip_address(server) in n for n in nets):
+        bad.append(f"group {STORAGE_GROUP} does not allow the server {server}")
+    return bad
+
+
+EXPOSE_MARK = "# pve-ctr expose"  # ends every rule pve-ctr writes for --expose, so an update can replace exactly those
+IPSET_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,30}$")
+
+
+def cpu_type(opts):
+    """The CPU model of a new container: --cpu, else CPU_TYPE (default host). `host` hands the guest the CPU of the node it starts on,
+    so a live move to a CPU that lacks one of its features fails when the target resumes it: start on the least capable node
+    (START_NODE) or give a named baseline."""
+    cpu = getattr(opts, "cpu", None) or CPU_TYPE
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", cpu):
+        die(f"--cpu is a CPU model name such as x86-64-v2-AES, x86-64-v3 or host, not '{cpu}'")
+    return cpu
+
+
+def expose_rules(ports, sources):
+    """VM firewall rules letting `sources` (IP set names or networks; default CLIENT_IPSET) reach `ports` ('8333', '53/udp')."""
+    rules = []
+    for spec in ports:
+        m = re.fullmatch(r"(\d{1,5})(?:/(tcp|udp))?", spec)
+        if not m or not 0 < int(m[1]) < 65536:
+            die(f"--expose is PORT or PORT/udp (1-65535), not '{spec}'")
+        for src in sources or [CLIENT_IPSET]:
+            try:
+                where = str(ipaddress.ip_network(src, strict=False))
+            except ValueError:
+                if not IPSET_NAME.fullmatch(src):
+                    die(f"--from is the name of a datacenter IP set or a network like 198.51.100.0/24, not '{src}'")
+                where = "+" + src
+            rules.append(f"IN ACCEPT -source {where} -p {m[2] or 'tcp'} -dport {int(m[1])} -log nolog {EXPOSE_MARK}")
+    return rules
+
+
+def ipset_problems(names):
+    """Reasons the IP sets a rule refers to are not usable (missing or empty), with where to fix them."""
+    bad, existing = [], None
+    for name in dict.fromkeys(names):
+        existing = existing if existing is not None else {s["name"] for s in pvesh_json("/cluster/firewall/ipset") or []}
+        where = f"Datacenter > Firewall > IPSet > Create, name it {name}, then select it and Add each network"
+        if name not in existing:
+            bad.append(f"IP set '{name}' does not exist ({where})")
+        elif not pvesh_json(f"/cluster/firewall/ipset/{name}"):
+            bad.append(f"IP set '{name}' has no networks in it ({where})")
+    return bad
+
+
+def _is_network(text):
+    try:
+        ipaddress.ip_network(text, strict=False)
+        return True
+    except ValueError:
+        return False
+
+
+def expose_problems(sources):
+    return ipset_problems([s for s in (sources or [CLIENT_IPSET]) if not _is_network(s)])
+
+
+def replace_expose(text, rules):
+    """A VM firewall file with its --expose rules replaced by `rules`; everything else is left as it is."""
+    kept = [l for l in text.splitlines() if not l.rstrip().endswith(EXPOSE_MARK)]
+    if "[RULES]" not in kept:
+        kept += ["", "[RULES]", ""]
+    i = kept.index("[RULES]") + 1
+    while i < len(kept) and not kept[i].startswith("["):
+        i += 1
+    while kept[i - 1] == "":
+        i -= 1
+    kept[i:i] = rules
+    return "\n".join(kept) + "\n"
+
+
+def firewall_text(groups, storage=False, expose=()):
+    """A VM firewall file: drop by default, containment first. Outbound rules live only in security groups;
+    the only inbound rules written here are the ones --expose asked for."""
+    # ctr-default comes first so that no added group can override what it drops; only the storage
+    # group goes above it, bound to the storage card
+    lines = f"GROUP {STORAGE_GROUP} -i net1\n" if storage else ""
+    lines += "".join(f"GROUP {g}\n" for g in dict.fromkeys((FW_GROUP, *groups)))
+    lines += "".join(f"{r}\n" for r in expose)
+    return ("[OPTIONS]\n\nenable: 1\ndhcp: 1\nndp: 1\nmacfilter: 1\npolicy_in: DROP\npolicy_out: DROP\n\n"
+            f"[RULES]\n\n{lines}")
+
+
+def write_firewall(vmid, groups, storage, expose=()):
+    with open(f"/etc/pve/firewall/{vmid}.fw", "w") as f:
+        f.write(firewall_text(groups, storage, expose))
+
+
+def opens_everything(rule):
+    return (rule.get("enable") and rule.get("type") == "out" and rule.get("action") == "ACCEPT"
+            and rule.get("dest") in (None, "", "0.0.0.0/0", "::/0") and not rule.get("macro"))
+
+
+def firewall_problems(vmid, node, storage_nic=None):
+    """Reasons this VM's firewall does not enforce the container boundary (empty = fine)."""
+    base = f"/nodes/{node}/qemu/{vmid}/firewall"
+    options = pvesh_json(f"{base}/options") or {}
+    bad = []
+    if not options.get("enable"):
+        bad.append("the VM firewall is off (VM > Firewall > Options > Firewall)")
+    if options.get("policy_in", "DROP") == "ACCEPT":
+        bad.append("Input Policy is ACCEPT, should be DROP")
+    if options.get("policy_out", "ACCEPT") == "ACCEPT":
+        bad.append("Output Policy is ACCEPT, should be DROP")
+    existing, contained, storage_open = group_names(), False, False
+    for rule in sorted(pvesh_json(f"{base}/rules") or [], key=lambda r: r["pos"]):
+        if not rule.get("enable"):
+            continue
+        if rule["type"] != "group":
+            if not contained and opens_everything(rule):
+                bad.append(f"a rule above {FW_GROUP} allows all outbound traffic")
+            if rule["type"] == "in" and str(rule.get("source") or "").startswith("+"):
+                bad += ipset_problems([rule["source"][1:]])
+        elif rule["action"] == FW_GROUP:
+            contained = True
+        elif rule["action"] == STORAGE_GROUP:
+            if not storage_nic or rule.get("iface") != storage_nic:
+                bad.append(f"group {STORAGE_GROUP} belongs only on a storage card"
+                           + (f"; set its interface to {storage_nic}" if storage_nic else ""))
+            elif not contained:
+                storage_open = True
+        elif rule["action"] not in existing:
+            bad.append(f"security group '{rule['action']}' does not exist")
+        elif not contained and any(map(opens_everything, pvesh_json(f"/cluster/firewall/groups/{rule['action']}"))):
+            bad.append(f"group '{rule['action']}' allows all outbound traffic and is above {FW_GROUP};"
+                       " move it below")
+    if not contained:
+        bad.append(f"group {FW_GROUP} is not inserted and enabled")
+    if storage_nic and not storage_open:
+        bad.append(f"group {STORAGE_GROUP} must be inserted for {storage_nic}, enabled, above {FW_GROUP}")
+    return bad
+
+
+def local_folders():
+    """(vmid, name, folder) of every VM on this node that keeps its volumes in a CephFS folder."""
+    found = []
+    for path in sorted(glob.glob(f"{NODE_CONFIGS}/{socket.gethostname()}/qemu-server/*.conf")):
+        with open(path) as f:
+            text = f.read()
+        storage = storage_of(text)
+        if storage and storage.get("subpath"):
+            name = re.search(r"^name: (.*)$", text, re.M)
+            found.append((os.path.basename(path)[:-5], name[1] if name else "?", storage["folder"], storage))
+    return found
+
+
+def folder_usage(folder):
+    """(bytes used, bytes allowed) of a folder, or None when it cannot be read."""
+    r = ceph_fs("subvolume", "info", CEPHFS, folder, "--group_name", SUBVOLUME_GROUP, check=False)
+    if r.returncode:
+        return None
+    info = json.loads(r.stdout)
+    used, quota = info.get("bytes_used"), info.get("bytes_quota")
+    if not isinstance(used, int) or not isinstance(quota, int) or quota <= 0:
+        return None
+    return used, quota
+
+
+def install_templates():
+    """PVE::Notify needs <name>-subject/-body templates; written once, in the cluster-wide place."""
+    os.makedirs(TEMPLATE_DIR, exist_ok=True)
+    for suffix, text in (("subject", "{{title}}\n"),
+                         ("body", "{{body}}\n\n--\npve-ctr quota on {{hostname}} | severity: {{severity}}\n")):
+        path = f"{TEMPLATE_DIR}/ctr-quota-{suffix}.txt.hbs"
+        if not os.path.exists(path):
+            with open(path, "w") as f:
+                f.write(text)
+
+
+PERL_NOTIFY = (
+    'my ($sev,$title,$body,$host)=@ARGV; PVE::Notify::notify($sev, "ctr-quota",'
+    ' { title=>$title, body=>$body, hostname=>$host, severity=>$sev },'
+    ' { hostname=>$host, type=>"ctr-quota" });')
+
+
+def notify(severity, title, body):
+    """Through Proxmox's notification system (your matchers decide who is told); mail to root if that fails."""
+    host = socket.gethostname()
+    try:
+        install_templates()
+        r = subprocess.run(["perl", "-MPVE::Notify", "-e", PERL_NOTIFY, severity, title, body, host],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and not re.search(r"error|could not|failed", r.stdout + r.stderr, re.I):
+            return "PVE::Notify (matchers apply)"
+        why = (r.stderr or r.stdout).strip()[:200] or f"exit {r.returncode}"
+    except OSError as e:
+        why = str(e)
+    subprocess.run(["/usr/sbin/sendmail", "root"], text=True, input=f"Subject: [{severity}] {title}\n\n{body}\n")
+    return f"sendmail fallback ({why})"
+
+
+def quota_pass(now, threshold, send=notify):
+    """One look at every folder on this node. Edge triggered: an error page when a folder passes `threshold`
+    percent, a warning every QUOTA_REMIND_MIN minutes while it stays there, an info when it is back
+    5 points lower. Returns one line per folder."""
+    os.makedirs(QUOTA_STATE, exist_ok=True)
+    host, lines = socket.gethostname(), []
+    for vmid, name, folder, storage in local_folders():
+        with on_fs(storage):
+            usage = folder_usage(folder)
+            fs_now, group_now = CEPHFS, SUBVOLUME_GROUP
+        if not usage:
+            lines.append(f"{vmid} {name}: no reading for folder {folder}")
+            continue
+        used, quota = usage
+        pct = used * 100 / quota
+        lines.append(f"{vmid} {name}: {pct:.0f}% ({used / 2**30:.1f} of {quota / 2**30:.0f} GiB)")
+        state_file = f"{QUOTA_STATE}/{vmid}"
+        try:
+            with open(state_file) as f:
+                prev, prev_ts = f.read().split()
+                prev_ts = int(prev_ts)
+        except (OSError, ValueError):
+            prev, prev_ts = "ok", 0
+        if os.path.exists(QUOTA_MUTE):
+            lines[-1] += " (muted)"
+            prev_new = ("ok", now)
+        elif pct >= threshold:
+            detail = (f"folder '{folder}' of VM {vmid} ({name}) on {host} is {pct:.0f}% full:"
+                      f" {used / 2**30:.1f} of {quota / 2**30:.0f} GiB.\n"
+                      f"At 100% writes fail; a database in it crashes and its VM powers off. Raise the limit:\n"
+                      f"  ceph fs subvolume resize {fs_now} {folder} {quota * 2} --group_name {group_now}\n"
+                      f"(that doubles it). Planned work: touch {QUOTA_MUTE} to silence, rm it to re-arm.")
+            if prev != "bad":
+                send("error", f"ctr {name} ({vmid}): folder {pct:.0f}% FULL", detail)
+                prev_new = ("bad", now)
+            elif now - prev_ts >= QUOTA_REMIND_MIN * 60:
+                send("warning", f"ctr {name} ({vmid}): folder still {pct:.0f}% full", detail)
+                prev_new = ("bad", now)
+            else:
+                prev_new = (prev, prev_ts)
+        elif prev == "bad" and pct >= threshold - 5:
+            prev_new = (prev, prev_ts)  # between the two lines: say nothing, stay armed
+        else:
+            if prev == "bad":
+                send("info", f"ctr {name} ({vmid}): folder back to {pct:.0f}%",
+                     f"folder '{folder}' of VM {vmid} ({name}) on {host}: {used / 2**30:.1f} of {quota / 2**30:.0f} GiB.")
+            prev_new = ("ok", now)
+        with open(state_file, "w") as f:
+            f.write(f"{prev_new[0]} {prev_new[1]}")
+    return lines
+
+
+def quota_cmd(opts):
+    threshold = int(os.environ.get("QUOTA_ALERT_PCT", "90"))
+    if opts.test_notify:
+        how = notify(opts.test_notify, f"pve-ctr quota TEST ({opts.test_notify}) from {socket.gethostname()}",
+                     f"Severity-{opts.test_notify} test. If this reached you, the {opts.test_notify} matcher works.\n"
+                     f"timestamp: {time.strftime('%Y-%m-%dT%H:%M:%S%z')}")
+        print(f"sent via: {how} as severity={opts.test_notify}; confirm it ARRIVED where a real one should")
+        sys.exit(0)
+    lines = quota_pass(int(time.time()), threshold)
+    if opts.alert:
+        for line in lines:
+            subprocess.run(["logger", "-t", "pve-ctr-quota", line])
+        sys.exit(0)  # a oneshot must not look failed
+    print("\n".join(lines) or "no folders on this node")
+    sys.exit(0)
+
+
+def check(opts):
+    """pve-ctr check [vmid]: plain pass/fail for the container boundary."""
+    node, failed = socket.gethostname(), 0
+    vms = [opts.vmid] if opts.vmid else sorted(
+        v["vmid"] for v in pvesh_json(f"/nodes/{node}/qemu") or []
+        if "ctr" in re.split(r"[;, ]+", v.get("tags") or ""))
+    for vmid in vms:
+        conf = output("qm", "config", str(vmid))
+        nics = re.findall(r"^(net\d+): (.*)$", conf, re.M)
+        problems = [] if nics else ["no network card"]
+        storage, storage_nic, storage_bridges = storage_of(conf), None, {STORAGE_VNET}
+        for nic, value in nics:  # the storage card may be on a VNet other than the default
+            fields = dict(f.split("=", 1) for f in value.split(",") if "=" in f)
+            if storage and fields.get("virtio", "").lower() == storage["mac"].lower():
+                storage_bridges.add(fields.get("bridge", ""))
+        for nic, value in nics:
+            fields = dict(f.split("=", 1) for f in value.split(",") if "=" in f)
+            bridge = fields.get("bridge", "")
+            if storage and fields.get("virtio", "").lower() == storage["mac"].lower():
+                storage_nic = nic
+                found = storage_problems(bridge, node, storage["server"])
+            else:
+                found = network_problems(bridge, node)
+                if bridge in storage_bridges:
+                    found.append("the container's own card is on the storage VNet")
+            problems += [f"{nic}: {p}" for p in found]
+            if "tag" in fields or "trunks" in fields:
+                problems.append(f"{nic} sets its own VLAN; the VNet must decide that")
+            if fields.get("firewall") != "1":
+                problems.append(f"{nic} does not have the firewall box ticked")
+        if storage and not storage_nic:
+            problems.append(f"no card has the storage address {storage['mac']}")
+        if storage:
+            with on_fs(storage):
+                quota = folder_quota(storage["folder"]) if storage.get("subpath") else 0
+            if not quota:
+                problems.append(f"folder '{storage['folder']}' has no size limit"
+                                f" (a CephFS subvolume made by pve-ctr create)")
+        problems += firewall_problems(vmid, node, storage_nic)
+        print(f"VM {vmid}: " + ("PASS" if not problems else "FAIL"))
+        for pr in problems:
+            print(f"  - {pr}")
+        failed += bool(problems)
+    if not vms:
+        print("no container VMs on this node")
+    sys.exit(1 if failed else 0)
+
+
+def create(opts):
+    for f in (KERNEL, INITRD):
+        if not os.path.exists(f):
+            die(f"{f} is missing")
+    if subprocess.run(["qm", "config", str(opts.vmid)], capture_output=True).returncode == 0:
+        die(f"VM {opts.vmid} already exists")
+    reference = opts.image
+    first = reference.split("/")[0]
+    if "/" not in reference or not ("." in first or ":" in first):
+        reference = "docker.io/" + (reference if "/" in reference else f"library/{reference}")
+    if ":" not in reference.rsplit("/", 1)[-1]:
+        reference += ":latest"
+    autofill_storage(opts)
+    if opts.sources and not opts.expose:
+        die("--from says who may reach the ports --expose opens; give --expose as well")
+    expose = expose_rules(opts.expose, opts.sources)
+    target, here = choose_node(opts, bool(opts.nfs)), socket.gethostname()
+    cmdline = kernel_cmdline(opts)  # fail on bad options before downloading anything
+    storage = storage_config(opts)  # also picks the storage card's MAC
+    problems = network_problems(opts.vnet, target, opts.group)
+    if expose:
+        problems += expose_problems(opts.sources)
+    if STORAGE_GROUP in opts.group:
+        problems.append(f"group {STORAGE_GROUP} is added by --nfs itself, not by --group")
+    if storage:
+        if opts.vnet == opts.storage_vnet:
+            problems.append("--vnet and --storage-vnet must differ")
+        problems += storage_problems(opts.storage_vnet, target, storage["server"])
+        problems += storage_conflicts(storage)
+    if problems:
+        die("refusing to create the VM:\n  - " + "\n  - ".join(problems))
+    if getattr(opts, "dry_run", False):
+        print(f"dry run: would create VM {opts.vmid} ({opts.name}) from {reference} on {target}"
+              + (f"; open to {len(expose)} rule(s): " + "; ".join(r.split(" -source ")[1].split(" -log")[0] for r in expose) if expose else "")
+              + (f", folder '{storage['folder']}' ({opts.quota or DEFAULT_QUOTA_GIB} GiB) on {opts.nfs}, storage address {storage['address']}"
+                 if storage else "") + "; nothing was changed")
+        return
+
+    archive = pull(reference, opts.vmid)
+    made = None
+    try:
+        if storage:  # the host makes the folder: a guest cannot set its own size limit
+            storage["subpath"], created = provision_folder(storage, opts.quota)
+            opts.storage_subpath = storage["subpath"]  # build() describes the same folder
+            made = storage["folder"] if created else None
+        with tempfile.TemporaryDirectory(prefix="pve-ctr-", dir=WORK_DIR) as work:
+            built = build(archive, work, opts)
+            cmd = ["qm", "create", str(opts.vmid), "--name", opts.name, "--machine", "microvm",
+                   "--cores", str(opts.cores), "--memory", str(opts.memory), "--cpu", cpu_type(opts),
+                   "--serial0", "socket", "--vga", "serial0", "--tags", "ctr",
+                   "--net0", f"virtio,bridge={opts.vnet},firewall=1",
+                   "--description", f"pve-ctr image: {reference}\npve-ctr digest: {built['digest']}",
+                   "--virtio0", f"{opts.storage}:0,import-from={work}/root.img,ro=1",
+                   "--args", vm_args(built["config"], cmdline)]
+            if built["data"]:
+                cmd += ["--virtio1", f"{opts.storage}:0,import-from={work}/data.img"]
+            if storage:
+                cmd += ["--net1", f"virtio={storage['mac']},bridge={opts.storage_vnet},firewall=1"]
+            if built["data"]:
+                cmd += ["--protection", "1"]  # refuse "qm destroy" while it holds data
+            run(*cmd)
+            made = None  # the VM exists; the folder belongs to it now
+            write_firewall(opts.vmid, opts.group, bool(storage), expose)
+    finally:
+        os.unlink(archive)
+        if made:  # nothing used it yet, so nothing is lost
+            ceph_fs("subvolume", "rm", CEPHFS, made, "--group_name", SUBVOLUME_GROUP, check=False)
+    print(f"created VM {opts.vmid} from {reference} ({built['digest']})")
+    if expose:
+        print("open to: " + "; ".join(r.split(" -source ")[1].split(" -log")[0] for r in expose))
+    if storage:
+        print(f"{', '.join(built['config']['volumes'])} kept on {opts.nfs} in folder '{storage['folder']}'"
+              f" (storage card on VNet {opts.storage_vnet}, {storage['address']})")
+        print(f"size limit {folder_quota(storage['folder']) // 2**30} GiB (CephFS subvolume {CEPHFS}/{storage['folder']})")
+        print(f"destroying the VM leaves that folder; pass --folder {storage['folder']} to use it again")
+    elif built["config"]["volumes"]:
+        print(f"data disk virtio1 ({opts.data_size}G) holds: {', '.join(built['config']['volumes'])}")
+        print(f"VM {opts.vmid} is protected against deletion; to really delete it and its data:"
+              f" qm set {opts.vmid} --protection 0 && qm destroy {opts.vmid}")
+    conf = output("qm", "config", str(opts.vmid))
+    mac = re.search(r"^net0: virtio=([0-9A-Fa-f:]{17})", conf, re.M)[1]
+    v = next(x for x in pvesh_json("/cluster/sdn/vnets") if x["vnet"] == opts.vnet)
+    print(f"VM {opts.vmid} {opts.name}: VNet {opts.vnet} (VLAN {v.get('tag')}), MAC {mac}, security groups: {', '.join(dict.fromkeys((*([STORAGE_GROUP] if storage else []), FW_GROUP, *opts.group)))}")
+    print(f"add a DHCP reservation for {mac} on your DHCP server if this needs a fixed address")
+    if target != here:  # stopped, with its disks on shared storage: only the configuration moves
+        try:
+            run("qm", "migrate", str(opts.vmid), target)
+        except subprocess.CalledProcessError:
+            die(f"VM {opts.vmid} was created on {here} but could not be moved to {target}; move it with: qm migrate {opts.vmid} {target}")
+        print(f"VM {opts.vmid} is on {target}")
+    if opts.start:
+        run("qm", "start", str(opts.vmid)) if target == here else run("ssh", "-o", "BatchMode=yes", target, "qm", "start", str(opts.vmid))
+
+
+def ctr_state(vmid):
+    """What a container VM's config says: its container configuration, the notes pve-ctr keeps, the root disk and any unused disks."""
+    text = output("qm", "config", str(vmid), "--current")
+    am = re.search(r"^args: (.*)$", text, re.M)
+    blob = re.search(r"name=opt/ctr/config,string=([A-Za-z0-9+/=]+)", am[1]) if am else None
+    if not blob:
+        die(f"VM {vmid} is not a pve-ctr container (its args carry no container configuration)")
+    try:
+        config = json.loads(base64.b64decode(blob[1]))
+    except ValueError:
+        die(f"VM {vmid}: the container configuration in its args is damaged")
+    dm = re.search(r"^description: (.*)$", text, re.M)
+    notes = {}
+    for line in urllib.parse.unquote(dm[1] if dm else "").splitlines():
+        key, sep, value = line.partition(": ")
+        if sep:
+            notes[key] = value
+    disk = re.search(r"^virtio0: ([^,\s]+)", text, re.M)
+    if not disk:
+        die(f"VM {vmid} has no root disk on virtio0")
+    lock = re.search(r"^lock: (\S+)", text, re.M)
+    return dict(args=am[1], config=config, notes=notes, disk=disk[1], lock=lock[1] if lock else None,
+                unused=dict(re.findall(r"^(unused\d+): ([^,\s]+)", text, re.M)))
+
+
+def stop_vm(vmid, timeout):
+    """Shut the VM down (hard stop after `timeout`) and wait until it is stopped. Returns whether it was running."""
+    if "status: running" not in output("qm", "status", str(vmid)):
+        return False
+    run("qm", "shutdown", str(vmid), "--timeout", str(timeout), "--forceStop", "1")
+    for _ in range(timeout // 2 + 60):  # an HA-managed VM is stopped by the HA manager, a moment later
+        if "status: stopped" in output("qm", "status", str(vmid)):
+            return True
+        time.sleep(2)
+    die(f"VM {vmid} did not stop; nothing was changed")
+
+
+def start_vm(vmid):
+    run("qm", "start", str(vmid))
+    for _ in range(10):
+        if "status: running" in output("qm", "status", str(vmid)):
+            return
+        time.sleep(2)
+    print(f"warning: VM {vmid} is not running after the start; look at `qm terminal {vmid}`, or: pve-ctr rollback {vmid}")
+
+
+def image_config_at(reference, digest):
+    """The config of the image a container was made from, fetched by digest (for containers made before overrides were recorded)."""
+    repo = reference.rsplit(":", 1)[0] if ":" in reference.rsplit("/", 1)[-1] else reference
+    try:
+        return json.loads(output("skopeo", "inspect", "--config", f"docker://{repo}@{digest}")).get("config") or {}
+    except (subprocess.CalledProcessError, ValueError):
+        die(f"cannot read the image this container was made from ({repo}@{digest}) to work out what was set by hand;"
+            " give the --env values again (and the command after --) to say what to keep")
+
+
+def overrides_of(config, reference, digest):
+    """{'env': [...], 'cmd': [...]}: what was set by hand at create. Recorded for new containers; worked out for older ones."""
+    if "overrides" in config:
+        return config["overrides"]
+    old = image_config_at(reference, digest)
+    image_env = dict(kv.split("=", 1) for kv in old.get("Env") or [] if "=" in kv)
+    env = [kv for kv in config.get("env", []) if "=" in kv and image_env.get(kv.split("=", 1)[0]) != kv.split("=", 1)[1]]
+    entry, cmd = list(old.get("Entrypoint") or []), list(old.get("Cmd") or [])
+    args = config.get("args", [])
+    return {"env": env, "cmd": [] if args == entry + cmd else (args[len(entry):] if args[:len(entry)] == entry else args)}
+
+
+def notes_text(image, digest, previous=None):
+    lines = [f"pve-ctr image: {image}", f"pve-ctr digest: {digest}"]
+    if previous:
+        lines += [f"pve-ctr previous digest: {previous['digest']}", f"pve-ctr previous volume: {previous['volume']}",
+                  "pve-ctr previous args: " + base64.b64encode(previous["args"].encode()).decode()]
+    return "\n".join(lines)
+
+
+def with_cmdline(args, cmdline):
+    """The args string with its kernel command line replaced."""
+    return re.sub(r"-append '[^']*'", lambda m: f"-append '{cmdline}'", args, count=1)
+
+
+def network_only(opts, st):
+    """pve-ctr update VMID --ip ...: change how the container gets its address, nothing else. The root disk, MAC, storage card and
+    data are not touched; the VM restarts once. The earlier args kept for rollback get the same address so a rollback does not undo it."""
+    config, notes = st["config"], st["notes"]
+    cmdline = kernel_cmdline(argparse.Namespace(ip=opts.ip, name=config.get("hostname") or f"ctr{opts.vmid}", nfs="storage" in config))
+    new_args = with_cmdline(st["args"], cmdline)
+    if new_args == st["args"]:
+        print(f"VM {opts.vmid} already uses that; nothing to do")
+        return
+    previous = None
+    if notes.get("pve-ctr previous args"):
+        previous = dict(digest=notes.get("pve-ctr previous digest", "unknown"), volume=notes.get("pve-ctr previous volume", ""),
+                        args=with_cmdline(base64.b64decode(notes["pve-ctr previous args"]).decode(), cmdline))
+    was_running = stop_vm(opts.vmid, config.get("stop_timeout", 30) + 30)
+    run("qm", "set", str(opts.vmid), "--args", new_args, "--description",
+        notes_text(notes.get("pve-ctr image", ""), notes.get("pve-ctr digest", "unknown"), previous), stdout=subprocess.DEVNULL)
+    print(f"VM {opts.vmid}: {re.search(r'ip=[^ ]*', cmdline)[0]}")
+    if was_running:
+        start_vm(opts.vmid)
+    else:
+        print("the VM was stopped and stays stopped")
+
+
+def with_config(args, change):
+    """The args string with the container configuration (the base64 blob for the guest) changed by `change(dict)`."""
+    def sub(m):
+        cfg = json.loads(base64.b64decode(m[1]))
+        change(cfg)
+        return "name=opt/ctr/config,string=" + base64.b64encode(json.dumps(cfg, separators=(",", ":")).encode()).decode()
+    return re.sub(r"name=opt/ctr/config,string=([A-Za-z0-9+/=]+)", sub, args, count=1)
+
+
+def restart_only(opts, st):
+    """pve-ctr update VMID --restart POLICY [--restart-delay S]: what the container's VM does when the container stops by itself.
+    Read by the guest at boot, so the VM restarts once; the earlier args kept for rollback get the same policy."""
+    def change(cfg):
+        cfg["restart"] = opts.restart
+        cfg.pop("restart_delay", None)
+        if opts.restart != "no" and opts.restart_delay:
+            cfg["restart_delay"] = opts.restart_delay
+    config, notes = st["config"], st["notes"]
+    new_args = with_config(st["args"], change)
+    if new_args == st["args"]:
+        print(f"VM {opts.vmid} already has that restart policy; nothing to do")
+        return
+    previous = None
+    if notes.get("pve-ctr previous args"):
+        previous = dict(digest=notes.get("pve-ctr previous digest", "unknown"), volume=notes.get("pve-ctr previous volume", ""),
+                        args=with_config(base64.b64decode(notes["pve-ctr previous args"]).decode(), change))
+    was_running = stop_vm(opts.vmid, config.get("stop_timeout", 30) + 30)
+    run("qm", "set", str(opts.vmid), "--args", new_args, "--description",
+        notes_text(notes.get("pve-ctr image", ""), notes.get("pve-ctr digest", "unknown"), previous), stdout=subprocess.DEVNULL)
+    print(f"VM {opts.vmid}: restart policy {opts.restart}" + (f", {opts.restart_delay}s apart" if opts.restart != "no" and opts.restart_delay else ""))
+    if was_running:
+        start_vm(opts.vmid)
+    else:
+        print("the VM was stopped and stays stopped")
+
+
+def expose_only(opts, st):
+    """pve-ctr update VMID --expose PORT|none [--from ...]: replace the ports the container accepts. Firewall file only;
+    the VM is not touched."""
+    if opts.expose == ["none"]:
+        rules = []
+    else:
+        rules = expose_rules(opts.expose, opts.sources)
+        bad = expose_problems(opts.sources)
+        if bad:
+            die("refusing to change the firewall:\n  - " + "\n  - ".join(bad))
+    path = f"/etc/pve/firewall/{opts.vmid}.fw"
+    try:
+        with open(path) as f:
+            text = f.read()
+    except FileNotFoundError:
+        die(f"VM {opts.vmid} has no firewall file ({path}); pve-ctr check will say what is wrong")
+    new = replace_expose(text, rules)
+    if new == text:
+        print(f"VM {opts.vmid} already accepts exactly that; nothing to do")
+        return
+    with open(path, "w") as f:
+        f.write(new)
+    print(f"VM {opts.vmid} accepts: " + ("; ".join(r.split(" -source ")[1].split(" -log")[0] for r in rules) or "nothing from --expose"))
+
+
+def update_cmd(opts):
+    st = ctr_state(opts.vmid)
+    if st["lock"]:
+        die(f"VM {opts.vmid} is locked ({st['lock']}); nothing was changed")
+    if getattr(opts, "sources", None) and not getattr(opts, "expose", None):
+        die("--from says who may reach the ports --expose opens; give --expose as well")
+    if getattr(opts, "expose", None):
+        if opts.image or opts.env or opts.cmd or opts.force or opts.ip:
+            die("--expose and --from change only the firewall; give them without other changes")
+        return expose_only(opts, st)
+    if getattr(opts, "restart", None) and (opts.image or opts.env or opts.cmd or opts.force or opts.ip):
+        die("--restart changes only that policy; give it without other changes")
+    if getattr(opts, "restart_delay", None) and not getattr(opts, "restart", None):
+        die("--restart-delay goes with --restart")
+    if getattr(opts, "restart", None):
+        return restart_only(opts, st)
+    if opts.ip and not (opts.image or opts.env or opts.cmd or opts.force):
+        return network_only(opts, st)
+    missing = [t for t in NEEDS if not shutil.which(t)]
+    if missing:
+        die(f"missing tools: {', '.join(missing)} (apt install skopeo umoci e2fsprogs)")
+    config, notes = st["config"], st["notes"]
+    reference = opts.image or notes.get("pve-ctr image")
+    if not reference:
+        die("this VM does not record its image; give --image")
+    old_digest = notes.get("pve-ctr digest", "unknown")
+    overrides = overrides_of(config, reference, old_digest)
+    env, cmd = overrides["env"] + list(opts.env), opts.cmd or overrides["cmd"]
+    again = argparse.Namespace(volume=list(config.get("volumes", [])), env=env, cmd=cmd, name=config.get("hostname") or f"ctr{opts.vmid}",
+                               stop_timeout=config.get("stop_timeout", 30), nfs=None, storage_ip=None, folder=None, quota=None,
+                               keep_data=True, data_size=1)
+    archive = pull(reference, opts.vmid)
+    try:
+        with tempfile.TemporaryDirectory(prefix="pve-ctr-", dir=WORK_DIR) as work:
+            built = build(archive, work, again)
+            if built["digest"] == old_digest and not opts.force and not opts.env and not opts.cmd:
+                print(f"VM {opts.vmid} already runs {reference} ({old_digest}); nothing to do")
+                return
+            new_config = built["config"]
+            if "storage" in config:
+                new_config["storage"] = config["storage"]  # same card, same folder
+            for key in ("restart", "restart_delay"):  # what to do when it stops by itself is not the image's to change
+                if key in config:
+                    new_config[key] = config[key]
+            cmdline = re.search(r"-append '([^']*)'", st["args"])[1]
+            if opts.ip:
+                cmdline = kernel_cmdline(argparse.Namespace(ip=opts.ip, name=again.name, nfs="storage" in config))
+            new_args = vm_args(new_config, cmdline)
+            was_running = stop_vm(opts.vmid, config.get("stop_timeout", 30) + 30)
+            kept = notes.get("pve-ctr previous volume")
+            for key, volume in st["unused"].items():  # only one earlier root disk is kept: the one from the update before this
+                if volume == kept:
+                    run("qm", "set", str(opts.vmid), "--delete", key)
+            storage = st["disk"].split(":")[0]
+            before = set(st["unused"].values()) - {kept}
+            run("qm", "set", str(opts.vmid), "--virtio0", f"{storage}:0,import-from={work}/root.img,ro=1", "--args", new_args,
+                "--description", notes_text(reference, built["digest"]), stdout=subprocess.DEVNULL)  # qm echoes --args: it holds the env
+            after = set(ctr_state(opts.vmid)["unused"].values())
+            replaced = sorted(after - before) or [st["disk"]]
+            run("qm", "set", str(opts.vmid), "--description",
+                notes_text(reference, built["digest"], dict(digest=old_digest, volume=replaced[0], args=st["args"])), stdout=subprocess.DEVNULL)
+    finally:
+        os.unlink(archive)
+    print(f"VM {opts.vmid}: {reference}\n  {old_digest}\n  -> {built['digest']}\nthe old root disk is kept; undo with: pve-ctr rollback {opts.vmid}")
+    if was_running:
+        start_vm(opts.vmid)
+    else:
+        print(f"the VM was stopped and stays stopped")
+
+
+def move_cmd(opts):
+    """pve-ctr move VMID NODE: stop the container cleanly, move it offline, start it there. A running microVM cannot be
+    live-migrated, and killing one leaves its file locks on this node's NFS server, so the UI's online migration fails and
+    the container then cannot start anywhere else until those locks expire."""
+    here = socket.gethostname()
+    nodes, vms = cluster_state()
+    vm = next((v for v in vms if v.get("vmid") == opts.vmid), None)
+    if not vm:
+        die(f"no VM {opts.vmid} in this cluster")
+    if vm.get("node") != here:
+        die(f"VM {opts.vmid} is on {vm.get('node')}; run `pve-ctr move {opts.vmid} {opts.node}` there")
+    if opts.node == here:
+        die(f"VM {opts.vmid} is already on {here}")
+    if opts.node not in nodes:
+        die(f"no node {opts.node} in this cluster ({', '.join(sorted(nodes))})")
+    st = ctr_state(opts.vmid)
+    if st["lock"]:
+        die(f"VM {opts.vmid} is locked ({st['lock']}); nothing was changed")
+    if f"vm:{opts.vmid}" in {r.get("sid") for r in pvesh_json("/cluster/ha/resources") or []}:
+        die(f"VM {opts.vmid} is managed by HA; move it with: ha-manager crm-command relocate vm:{opts.vmid} {opts.node}"
+            " (a cold move, with the HA setting max_relocate and failback 0 as set when it was added)")
+    problems = []
+    if nodes[opts.node].get("status") != "online":
+        problems.append(f"{opts.node} is offline")
+    else:
+        why = node_ready(opts.node, "storage" in st["config"])
+        if why:
+            problems.append(f"{opts.node}: {why}")
+    for nic, bridge in re.findall(r"^(net\d+): [^\n]*?bridge=([^,\s]+)", output("qm", "config", str(opts.vmid), "--current"), re.M):
+        problems += [f"{nic} on {opts.node}: {p}" for p in network_problems(bridge, opts.node)]
+    if problems:
+        die(f"refusing to move VM {opts.vmid} to {opts.node}:\n  - " + "\n  - ".join(dict.fromkeys(problems)))
+    running = "status: running" in output("qm", "status", str(opts.vmid))
+    if opts.dry_run:
+        print(f"dry run: would {'stop VM ' + str(opts.vmid) + ', ' if running else ''}move it from {here} to {opts.node}"
+              + (" and start it there" if running else " (it is stopped and stays stopped)") + "; nothing was changed")
+        return
+    stop_vm(opts.vmid, st["config"].get("stop_timeout", 30) + 30)
+    try:
+        run("qm", "migrate", str(opts.vmid), opts.node)
+    except subprocess.CalledProcessError:
+        if running:
+            start_vm(opts.vmid)
+        die(f"VM {opts.vmid} could not be moved to {opts.node}" + ("; it is running again on " + here if running else ""))
+    print(f"VM {opts.vmid} is on {opts.node}")
+    if not running:
+        return
+    remote = ("ssh", "-o", "BatchMode=yes", opts.node, "qm")
+    try:
+        run(*remote, "start", str(opts.vmid))
+    except subprocess.CalledProcessError:
+        die(f"VM {opts.vmid} is on {opts.node} but did not start; run on {opts.node}: qm start {opts.vmid}")
+    for _ in range(10):
+        if "status: running" in output(*remote, "status", str(opts.vmid)):
+            print(f"VM {opts.vmid} is running on {opts.node}")
+            return
+        time.sleep(2)
+    print(f"warning: VM {opts.vmid} is not running on {opts.node} after the start; look at `qm terminal {opts.vmid}` there")
+
+
+def rollback_cmd(opts):
+    st = ctr_state(opts.vmid)
+    if st["lock"]:
+        die(f"VM {opts.vmid} is locked ({st['lock']}); nothing was changed")
+    notes = st["notes"]
+    volume, blob = notes.get("pve-ctr previous volume"), notes.get("pve-ctr previous args")
+    if not volume or not blob or volume not in st["unused"].values():
+        die(f"VM {opts.vmid} has no earlier root disk to go back to (an update keeps one)")
+    previous_args = base64.b64decode(blob).decode()
+    was_running = stop_vm(opts.vmid, st["config"].get("stop_timeout", 30) + 30)
+    run("qm", "set", str(opts.vmid), "--virtio0", f"{volume},ro=1", "--args", previous_args,
+        "--description", notes_text(notes.get("pve-ctr image", ""), notes.get("pve-ctr previous digest", "unknown"),
+                                    dict(digest=notes.get("pve-ctr digest", "unknown"), volume=st["disk"], args=st["args"])),
+        stdout=subprocess.DEVNULL)
+    print(f"VM {opts.vmid} is back on {notes.get('pve-ctr previous digest', 'the earlier image')};"
+          f" the newer root disk is kept (pve-ctr rollback {opts.vmid} again goes forward)")
+    if was_running:
+        start_vm(opts.vmid)
+    sys.exit(0)
+
+
+def cluster_vms():
+    """{vmid: (node, config text)} of every VM in the cluster."""
+    vms = {}
+    for path in glob.glob(f"{NODE_CONFIGS}/*/qemu-server/*.conf"):
+        with open(path) as f:
+            vms[int(os.path.basename(path)[:-5])] = (path.split("/")[-3], f.read())
+    return vms
+
+
+def folder_owners(vms):
+    """{folder: [vmid, ...]} for every VM that keeps its volumes in a CephFS folder."""
+    owners = {}
+    for vmid, (_, text) in vms.items():
+        storage = storage_of(text)
+        if storage and storage.get("subpath") and storage.get("cephfs", CEPHFS) == CEPHFS \
+                and storage.get("subvolume_group", SUBVOLUME_GROUP) == SUBVOLUME_GROUP:
+            owners.setdefault(storage["folder"], []).append(vmid)
+    return owners
+
+
+def folders_cmd(opts):
+    """Every folder in the group, the VM that uses it, and how full it is. A folder nobody uses is an ORPHAN:
+    its VM was removed (the data is kept on purpose); `pve-ctr destroy` is for live VMs, remove an orphan by hand."""
+    r = ceph_fs("subvolume", "ls", CEPHFS, "--group_name", SUBVOLUME_GROUP)
+    owners = folder_owners(cluster_vms())
+    for name in sorted(d["name"] for d in json.loads(r.stdout or "[]")):
+        usage = folder_usage(name)
+        size = f"{usage[0] / 2**30:.1f} of {usage[1] / 2**30:.0f} GiB" if usage else "size unknown"
+        who = "VM " + ", ".join(map(str, owners[name])) if name in owners else \
+            f"ORPHAN (no VM). Remove: ceph fs subvolume rm {CEPHFS} {name} --group_name {SUBVOLUME_GROUP}"
+        print(f"{name}: {size}; {who}")
+    sys.exit(0)
+
+
+def guest_ports():
+    """{port: number of VLANs it carries} for the guest ports (tap, veth, fwpr) of every VLAN-aware bridge on this node."""
+    r = subprocess.run(["bridge", "-j", "vlan", "show"], capture_output=True, text=True)
+    ports = {}
+    for entry in json.loads(r.stdout or "[]"):
+        name = entry.get("ifname", "")
+        if re.match(r"(tap|veth)\d+i\d+$|fwpr\d+p\d+$", name):
+            count = 0
+            for v in entry.get("vlans", []):
+                count += (v.get("vlanEnd", v["vlan"]) - v["vlan"]) + 1
+            ports[name] = count
+    return ports
+
+
+def vlan_pass(now, ports, send=notify, vm_name=lambda vmid: "?"):
+    """Page about a guest NIC whose port carries more than one VLAN: an untagged NIC on a VLAN-aware bridge gets all of them,
+    so the guest can join any network by tagging its own frames. Edge triggered like the quota alert: an error when it
+    starts, a warning every VLAN_REMIND_H hours while it lasts, an info when it is gone. Guests listed in VLAN_GUARD_ALLOW
+    (VM ids) may carry several. Returns one line per offending NIC."""
+    os.makedirs(VLAN_STATE, exist_ok=True)
+    allowed = {x.strip() for x in VLAN_GUARD_ALLOW.split(",") if x.strip()}
+    host, bad = socket.gethostname(), {}
+    for port, count in ports.items():
+        m = re.match(r"(?:tap|veth)(\d+)i(\d+)$|fwpr(\d+)p(\d+)$", port)
+        vmid, nic = (m[1] or m[3]), (m[2] or m[4])
+        if count > 1 and vmid not in allowed:
+            bad.setdefault((vmid, nic), []).append((port, count))
+    lines, seen = [], set()
+    for (vmid, nic), found in sorted(bad.items()):
+        key = f"{vmid}-net{nic}"
+        seen.add(key)
+        port, count = max(found, key=lambda f: f[1])
+        lines.append(f"VM {vmid} net{nic}: port {port} carries {count} VLANs")
+        state_file = f"{VLAN_STATE}/{key}"
+        try:
+            with open(state_file) as f:
+                prev_ts = int(f.read().split()[1])
+            known = True
+        except (OSError, ValueError, IndexError):
+            known, prev_ts = False, 0
+        detail = (f"VM {vmid} ({vm_name(vmid)}) on {host}: its net{nic} (port {port}) carries {count} VLANs, so the guest can join"
+                  f" any of them by tagging its own frames.\nGive that NIC a tag: qm set {vmid} --net{nic} <same options>,tag=N"
+                  f" (applies when the NIC is next plugged; a restart does it).\nRight now: bridge vlan del dev {port} vid 2-4094"
+                  f" (only if the guest uses nothing but its own VLAN).\nIf this VM is meant to carry several VLANs: set"
+                  f" VLAN_GUARD_ALLOW to include {vmid}.\nPlanned work: touch {VLAN_MUTE} to silence, rm it to re-arm.")
+        if os.path.exists(VLAN_MUTE):
+            lines[-1] += " (muted)"
+            continue
+        if not known:
+            send("error", f"VM {vmid} ({vm_name(vmid)}) net{nic}: port carries {count} VLANs", detail)
+            ts = now
+        elif now - prev_ts >= VLAN_REMIND_H * 3600:
+            send("warning", f"VM {vmid} ({vm_name(vmid)}) net{nic}: still carries {count} VLANs", detail)
+            ts = now
+        else:
+            ts = prev_ts
+        with open(state_file, "w") as f:
+            f.write(f"bad {ts}")
+    for name in os.listdir(VLAN_STATE):  # gone: say so once
+        if name not in seen:
+            vmid, nic = name.split("-net")
+            send("info", f"VM {vmid} ({vm_name(vmid)}) net{nic}: back to one VLAN", f"{name} on {host} no longer carries several VLANs.")
+            os.unlink(f"{VLAN_STATE}/{name}")
+    return lines
+
+
+def vlan_guard_cmd(opts):
+    names = {}
+    for vmid, (_, text) in cluster_vms().items():
+        m = re.search(r"^name: (.*)$", text, re.M)
+        names[str(vmid)] = m[1] if m else "?"
+    lines = vlan_pass(int(time.time()), guest_ports(), vm_name=lambda v: names.get(v, "?"))
+    if opts.alert:
+        for line in lines:
+            subprocess.run(["logger", "-t", "pve-ctr-vlanguard", line])
+        sys.exit(0)  # a oneshot must not look failed
+    print("\n".join(lines) or "no guest NIC carries more than one VLAN")
+    sys.exit(0)
+
+
+def orphan_pass(now, grace_h, send=notify, state_file=None):
+    """Page about folders no VM uses: once after `grace_h` hours, then every ORPHAN_REMIND_DAYS days. The state is
+    in the cluster file system, so the timers on all nodes agree and one page goes out. Returns one line per orphan."""
+    state_file = state_file or ORPHAN_STATE
+    try:
+        with open(state_file) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+    names = [d["name"] for d in json.loads(ceph_fs("subvolume", "ls", CEPHFS, "--group_name", SUBVOLUME_GROUP).stdout or "[]")]
+    owners = folder_owners(cluster_vms())
+    new_state, lines = {}, []
+    for name in sorted(n for n in names if n not in owners):
+        entry = dict(state.get(name) or {"first": now, "alerted": 0})  # a copy: changes must show up against `state`
+        age_h = (now - entry["first"]) / 3600
+        usage = folder_usage(name)
+        size = f"{usage[0] / 2**30:.1f} GiB used" if usage else "size unknown"
+        lines.append(f"{name}: orphan for {age_h:.0f} h, {size}")
+        due = age_h >= grace_h and (not entry["alerted"] or now - entry["alerted"] >= ORPHAN_REMIND_DAYS * 86400)
+        if due:
+            send("warning", f"ctr folder {name} has no VM ({size})",
+                 f"CephFS folder '{name}' has had no VM for {age_h / 24:.1f} days ({size}). Its VM was removed and the data kept"
+                 f" on purpose.\nTo attach it to a new VM: pve-ctr create ... --folder {name}\n"
+                 f"To delete it and its data: ceph fs subvolume rm {CEPHFS} {name} --group_name {SUBVOLUME_GROUP}\n"
+                 f"(pve-ctr folders lists all folders). Next reminder in {ORPHAN_REMIND_DAYS} days.")
+            entry["alerted"] = now
+        new_state[name] = entry
+    if new_state != state:
+        try:
+            with open(state_file, "w") as f:
+                json.dump(new_state, f)
+        except OSError as e:
+            lines.append(f"cannot save state ({e}): the next run will page again")
+    return lines
+
+
+def orphans_cmd(opts):
+    lines = orphan_pass(int(time.time()), int(os.environ.get("ORPHAN_GRACE_HOURS", ORPHAN_GRACE_H)))
+    if opts.alert:
+        for line in lines:
+            subprocess.run(["logger", "-t", "pve-ctr-orphans", line])
+        sys.exit(0)  # a oneshot must not look failed
+    print("\n".join(lines) or "no orphan folders")
+    sys.exit(0)
+
+
+def destroy_cmd(opts, ask=input, runner=run, interactive=None):
+    """Remove a VM made by pve-ctr and, unless --keep-folder, its folder with everything in it."""
+    vms = cluster_vms()
+    if opts.vmid not in vms:
+        die(f"no VM {opts.vmid} in this cluster")
+    node, text = vms[opts.vmid]
+    if config_of(text) is None:
+        die(f"VM {opts.vmid} was not made by pve-ctr; refusing (use qm destroy for other VMs)")
+    storage = storage_of(text) or {}  # a container made without --nfs or --volume has no folder
+    if node != socket.gethostname():
+        die(f"VM {opts.vmid} is on {node}; run this on {node}")
+    name = re.search(r"^name: (.*)$", text, re.M)
+    name = name[1] if name else "?"
+    folder = storage["folder"] if storage.get("subpath") and not opts.keep_folder else None
+    own = storage
+    note = ""
+    if folder:
+        key = lambda st: (st.get("cephfs", CEPHFS), st.get("subvolume_group", SUBVOLUME_GROUP), st.get("folder"))
+        others = [v for v, (_, t) in vms.items() if v != opts.vmid and storage_of(t) and key(storage_of(t)) == key(storage)]
+        if others:
+            folder, note = None, f"The folder is also used by VM {others[0]}, so it stays."
+    print(f"VM {opts.vmid} ({name}) on {node}: the VM and its disks will be deleted.")
+    if folder:
+        with on_fs(own):
+            usage = folder_usage(folder)
+        print(f"Folder '{folder}' ({f'{usage[0] / 2**30:.1f} GiB of data' if usage else 'size unknown'}) "
+              "will be deleted with everything in it. This cannot be undone.")
+    else:
+        print(note or (f"The folder '{storage['folder']}' stays; attach it to a new VM with --folder." if storage.get("folder")
+                       else "It has no folder."))
+    if not opts.yes:
+        if not (sys.stdin.isatty() if interactive is None else interactive):
+            die("not interactive: pass --yes to confirm")
+        if ask(f"Type {opts.vmid} to confirm: ").strip() != str(opts.vmid):
+            die("not confirmed; nothing was changed")
+    if "status: running" in output("qm", "status", str(opts.vmid)):
+        runner("qm", "shutdown", str(opts.vmid), "--timeout", "60", "--forceStop", "1")
+    runner("qm", "destroy", str(opts.vmid), "--purge", "--destroy-unreferenced-disks", "1")
+    if folder:
+        with on_fs(own):
+            ceph_fs("subvolume", "rm", CEPHFS, folder, "--group_name", SUBVOLUME_GROUP)
+        print(f"removed folder '{folder}'")
+    try:
+        os.unlink(f"{QUOTA_STATE}/{opts.vmid}")
+    except OSError:
+        pass
+    print(f"VM {opts.vmid} removed")
+    sys.exit(0)
+
+
+def container_rows(vms, status, firewall_dir="/etc/pve/firewall"):
+    """One dict per container VM in the cluster (a VM pve-ctr made), from the VM configs, the firewall files and the cluster's status list."""
+    rows = []
+    for vmid, (node, text) in sorted(vms.items()):
+        if config_of(text) is None:
+            continue
+        field = lambda key: (re.search(rf"^{key}: (.*)$", text, re.M) or [None, ""])[1].strip()
+        # the description is the file's leading `#` lines, each percent-encoded
+        notes = dict(urllib.parse.unquote(line[1:]).partition(": ")[::2] for line in text.splitlines() if line.startswith("#"))
+        ip = re.search(r"\bip=([^\s']+)", text)
+        address = "dhcp" if not ip or ip[1] == "dhcp" else ip[1].split(":")[0]
+        try:
+            with open(f"{firewall_dir}/{vmid}.fw") as f:
+                fw = f.read()
+        except OSError:
+            fw = ""
+        ports = []
+        for line in fw.splitlines():
+            m = re.search(r"-p (\w+) -dport (\d+) .*" + re.escape(EXPOSE_MARK) + "$", line.strip())
+            if m and (m[2], m[1]) not in ports:
+                ports.append((m[2], m[1]))
+        groups = [g for g in re.findall(r"^GROUP (\S+)", fw, re.M) if g not in (FW_GROUP, STORAGE_GROUP)]
+        storage = storage_of(text) or {}
+        rows.append(dict(vmid=vmid, name=field("name"), node=node, status=status.get(vmid, "?"), cores=field("cores") or "1",
+                         memory_mib=int(field("memory") or 512), image=notes.get("pve-ctr image", "?"), address=address,
+                         ports=[p if proto == "tcp" else f"{p}/{proto}" for p, proto in ports], groups=groups,
+                         folder=storage.get("folder") if storage.get("subpath") else None, cpu=field("cpu") or "default",
+                         restart=config_of(text).get("restart", "no")))
+    return rows
+
+
+def ls_cmd(opts):
+    """pve-ctr ls: every container in the cluster, from the VM configs (no ssh, nothing is started or changed)."""
+    status = {v.get("vmid"): v.get("status", "?") for v in pvesh_json("/cluster/resources", type="vm") or []}
+    rows = container_rows(cluster_vms(), status)
+    if opts.node:
+        rows = [r for r in rows if r["node"] == opts.node]
+    if opts.json:
+        print(json.dumps(rows, indent=2))
+        sys.exit(0)
+    if not rows:
+        print("no containers" + (f" on {opts.node}" if opts.node else " in this cluster") + " (made by pve-ctr create)")
+        sys.exit(0)
+    table = [("VMID", "NAME", "NODE", "STATUS", "CPU", "MEM", "IMAGE", "ADDRESS", "EXPOSED", "GROUPS", "RESTART")] + [
+        (str(r["vmid"]), r["name"], r["node"], r["status"], r["cores"], f"{r['memory_mib']}M", r["image"], r["address"],
+         ",".join(r["ports"]) or "-", ",".join(r["groups"]) or "-", r["restart"]) for r in rows]
+    widths = [max(len(row[i]) for row in table) for i in range(len(table[0]))]
+    for row in table:
+        print("  ".join(cell.ljust(w) for cell, w in zip(row, widths)).rstrip())
+    sys.exit(0)
+
+
+def logs_command(opts, node, here, follow=False):
+    """The journalctl command (wrapped in ssh when the node is not this one) that prints a container's console lines as JSON."""
+    cmd = ["journalctl", "-t", "pve-ctr", f"CTR_VMID={opts.vmid}", "-o", "json", "--no-pager"]
+    lines = 0 if follow else (opts.lines if opts.lines is not None else (None if opts.since else 100))
+    if lines is not None:
+        cmd += ["-n", str(lines)]
+    if not follow:
+        for flag, value in (("--since", opts.since), ("--until", opts.until)):
+            if value:
+                cmd += [flag, value]
+    else:
+        cmd.append("-f")
+    if node == here:
+        return cmd
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", node, shlex.join(cmd)]
+
+
+def log_entry(line, node):
+    """(microseconds, node, text) from one line of journalctl -o json, or None."""
+    try:
+        e = json.loads(line)
+        text = e["MESSAGE"]
+        if isinstance(text, list):  # the journal stores a line with odd bytes as a list of numbers
+            text = bytes(text).decode(errors="replace")
+        return int(e["__REALTIME_TIMESTAMP"]), node, text
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def log_line(entry, show_node, plain):
+    when, node, text = entry
+    if plain:
+        return text
+    stamp = datetime.datetime.fromtimestamp(when / 1e6).astimezone().isoformat(timespec="seconds")
+    return f"{stamp} {node} {text}" if show_node else f"{stamp} {text}"
+
+
+def read_logs(opts, nodes, here, popen=subprocess.Popen):
+    """[(microseconds, node, text)] from the journals of these nodes, oldest first, the last N when a count applies. Nodes are asked
+    at the same time; one that cannot be reached is reported and skipped."""
+    procs = {n: popen(logs_command(opts, n, here), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace") for n in nodes}
+    entries = []
+    for node, proc in procs.items():
+        try:
+            out, err = proc.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            print(f"warning: {node}: no answer within a minute; skipped", file=sys.stderr)
+            continue
+        if proc.returncode != 0:
+            print(f"warning: {node}: could not read its journal ({(err.strip().splitlines() or ['failed'])[-1][:100]}); skipped", file=sys.stderr)
+            continue
+        entries += [e for e in (log_entry(l, node) for l in out.splitlines()) if e]
+    entries.sort(key=lambda e: e[0])
+    lines = opts.lines if opts.lines is not None else (None if opts.since else 100)
+    return entries[-lines:] if lines else entries
+
+
+def follow_logs(opts, nodes, here, show_node, popen=subprocess.Popen, out=None):
+    """Print new lines from every node as they arrive, until Ctrl-C. A line is shown when it reaches us, so lines from different
+    nodes may be a moment out of order."""
+    import selectors
+    sel, procs = selectors.DefaultSelector(), []
+    for n in nodes:
+        proc = popen(logs_command(opts, n, here, follow=True), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
+        procs.append(proc)
+        sel.register(proc.stdout, selectors.EVENT_READ, n)
+    try:
+        while sel.get_map():
+            for key, _ in sel.select():
+                line = key.fileobj.readline()
+                if not line:
+                    sel.unregister(key.fileobj)
+                    continue
+                entry = log_entry(line, key.data)
+                if entry:
+                    print(log_line(entry, show_node, opts.plain), file=out, flush=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for proc in procs:
+            proc.terminate()
+
+
+def logs_cmd(opts):
+    """pve-ctr logs VMID: what the container wrote to its console, kept by pve-ctr-logd in the journal of the node it ran on. A
+    container that moved has lines on more than one node, so every node is asked and the lines are merged by time."""
+    here = socket.gethostname()
+    vms = cluster_vms()
+    if opts.vmid not in vms:
+        die(f"no VM {opts.vmid} in this cluster")
+    current, text = vms[opts.vmid]
+    if config_of(text) is None:
+        die(f"VM {opts.vmid} was not made by pve-ctr; it has no logs here")
+    nodes = [opts.node] if opts.node else sorted(os.path.basename(d) for d in glob.glob(f"{NODE_CONFIGS}/*") if os.path.isdir(d))
+    if not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", n) for n in nodes):
+        die(f"--node {opts.node!r}: not a node name")
+    probe = ["systemctl", "is-active", "--quiet", "pve-ctr-logd"]
+    if subprocess.run(probe if current == here else ["ssh", "-o", "BatchMode=yes", current, shlex.join(probe)]).returncode != 0:
+        print(f"warning: pve-ctr-logd is not running on {current}, so nothing new is being kept there "
+              "(systemctl enable --now pve-ctr-logd); older lines are still shown", file=sys.stderr)
+    entries = read_logs(opts, nodes, here)
+    show_node = len(nodes) > 1  # which node a line came from matters when a container may have moved
+    for e in entries:
+        print(log_line(e, show_node, opts.plain))
+    if opts.follow:
+        follow_logs(opts, nodes, here, show_node)
+    sys.exit(0)
+
+
+def main():
+    p = PagedParser(prog="pve-ctr", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--name", help="VM and host name (default: from the image)")
+    common.add_argument("--env", action="append", default=[], metavar="NAME=value")
+    common.add_argument("--volume", action="append", default=[], metavar="PATH",
+                        help="keep PATH: on a data disk that belongs to the VM, or on --nfs")
+    common.add_argument("--data-size", type=int, metavar="GiB",
+                        help="keep the volumes on a data disk of this size (default 8) instead of the cluster's NFS folder")
+    common.add_argument("--stop-timeout", type=int, default=30, metavar="SECONDS")
+    common.add_argument("--restart", choices=("no", "on-failure", "always"), default=None,
+                        help="what the VM does when the container stops by itself: no (default), on-failure (status other than 0, or it could not start), "
+                             "always. A stop you ask for (qm shutdown, the web interface) is never undone. Needs the init from 0.24.0 on the node")
+    common.add_argument("--restart-delay", type=int, metavar="SECONDS", help="wait this long before starting over (default 5)")
+    common.add_argument("--nfs", metavar="SERVER:/EXPORT",
+                        help="keep volumes on this server (default with --volume: the cluster's own, STORAGE_ADDRESS and SUBVOLUME_GROUP)")
+    common.add_argument("--storage-ip", metavar="ADDR/BITS", help="this VM's address on the storage network (default: the first free one)")
+    common.add_argument("--folder", help="directory in the export (default: VMID-NAME)")
+    common.add_argument("--quota", type=int, metavar="GiB",
+                        help=f"size limit of the folder, set when it is made (default {DEFAULT_QUOTA_GIB})")
+    # 4.0 until the server in use has the fix for CVE-2026-123042 (NFSv4.1)
+    common.add_argument("--nfs-version", choices=("4.0", "4.1"), default="4.0")
+    # settings: a flag beats the environment (PVE_CTR_<NAME>), which beats /etc/pve-ctr.conf, which beats the default
+    settings = argparse.ArgumentParser(add_help=False)
+    for key, flag, what in (("CEPHFS", "--cephfs", "CephFS file system"), ("SUBVOLUME_GROUP", "--subvolume-group", "its subvolume group"),
+                            ("STORAGE_VNET", "--storage-vnet", "VNet of the storage card"),
+                            ("FW_GROUP", "--fw-group", "security group every container gets"),
+                            ("STORAGE_GROUP", "--storage-group", "security group of the storage card"),
+                            ("STORAGE_ADDRESS", "--storage-address", "the NFS server's address, ADDR/BITS"),
+                            ("STORAGE_NET", "--storage-net", "who may mount: the containers' storage network"),
+                            ("NODE_EXCLUDE", "--node-exclude", "nodes pve-ctr never picks by itself (comma separated)"),
+                            ("START_NODE", "--start-node", "the node with the least capable CPU, where containers start so a host CPU fits every other node"),
+                            ("CLIENT_IPSET", "--client-ipset", "IP set of the networks that may reach exposed ports")):
+        settings.add_argument(flag, dest=f"set_{key}", metavar="VALUE", help=f"{what} (now {globals()[key] or 'not set'}; see `pve-ctr config`)")
+    settings.add_argument("--set", action="append", default=[], metavar="KEY=value",
+                          help="any setting by its name, as in /etc/pve-ctr.conf (the flags above are the same thing); `pve-ctr config` lists them")
+    sub = p.add_subparsers(dest="action", required=True, metavar="COMMAND")
+    sub.add_parser("config", parents=[settings], help="every setting, its value and where the value comes from (flag, environment, file, default)")
+    q = sub.add_parser("quota", parents=[settings], help="how full each container folder on this node is")
+    q.add_argument("--alert", action="store_true", help="page when a folder passes QUOTA_ALERT_PCT (default 90); for the timer")
+    q.add_argument("--test-notify", nargs="?", const="info", choices=("info", "notice", "warning", "error"),
+                   help="send one test notification at that severity")
+    u = sub.add_parser("update", parents=[settings], help="pull the image again and swap the root disk; the data stays")
+    u.add_argument("vmid", type=int)
+    u.add_argument("--image", help="a different reference (for example a new tag); default: the one recorded")
+    u.add_argument("--env", action="append", default=[], metavar="NAME=value", help="set or change a variable (kept from now on)")
+    u.add_argument("--force", action="store_true", help="swap even when the digest is unchanged")
+    u.add_argument("--restart", choices=("no", "on-failure", "always"),
+                   help="change what the VM does when the container stops by itself (alone: nothing else changes; the VM restarts once)")
+    u.add_argument("--restart-delay", type=int, metavar="SECONDS", help="with --restart: wait this long before starting over (default 5)")
+    u.add_argument("--ip", help="'dhcp' or ADDRESS/BITS,GATEWAY[,DNS]: change how the container gets its address (alone: nothing else changes)")
+    u.add_argument("--expose", action="append", default=[], metavar="PORT[/udp]|none",
+                   help="replace the ports this container accepts (alone: only the firewall changes); 'none' closes them all")
+    u.add_argument("--from", dest="sources", action="append", default=[], metavar="IPSET|NETWORK",
+                   help=f"who may connect to --expose (default: the IP set {CLIENT_IPSET})")
+    r = sub.add_parser("rollback", parents=[settings], help="swap back to the root disk the last update replaced")
+    r.add_argument("vmid", type=int)
+    ls = sub.add_parser("ls", parents=[settings], help="every container in the cluster: node, status, image, address, exposed ports")
+    ls.add_argument("--node", help="only the containers on this node")
+    ls.add_argument("--json", action="store_true", help="everything about each container, as JSON")
+    lg = sub.add_parser("logs", parents=[settings], help="what a container wrote to its console (kept by pve-ctr-logd, from when it was installed)")
+    lg.add_argument("vmid", type=int)
+    lg.add_argument("-f", "--follow", action="store_true", help="keep showing new lines (Ctrl-C ends)")
+    lg.add_argument("-n", "--lines", type=int, metavar="N", help="the last N lines (default 100; with --since: everything since)")
+    lg.add_argument("--since", metavar="TIME", help="from this time, as journalctl takes it: '2026-12-12 08:00', '1 hour ago', yesterday")
+    lg.add_argument("--until", metavar="TIME", help="up to this time")
+    lg.add_argument("--node", help="only this node's journal (default: every node, merged by time, so a container that moved keeps one history)")
+    lg.add_argument("--plain", action="store_true", help="only the container's text, without time stamps")
+    mv = sub.add_parser("move", parents=[settings], help="stop a container, move it to another node offline, start it there (never a live migration)")
+    mv.add_argument("vmid", type=int)
+    mv.add_argument("node")
+    mv.add_argument("--dry-run", action="store_true", help="check the target and say what would happen; change nothing")
+    c = sub.add_parser("create", parents=[common, settings])
+    c.add_argument("vmid", type=int)
+    c.add_argument("image")
+    c.add_argument("--storage", default="slow-storage")
+    c.add_argument("--vnet", help=f"SDN VNet to attach to (DEFAULT_VNET, now {DEFAULT_VNET})")
+    c.add_argument("--group", action="append", default=[], metavar="NAME",
+                   help=f"add a security group after {FW_GROUP} (repeatable), e.g. svc-postgres")
+    c.add_argument("--expose", action="append", default=[], metavar="PORT[/udp]",
+                   help="accept connections on this port (repeatable); the VM drops everything inbound otherwise")
+    c.add_argument("--from", dest="sources", action="append", default=[], metavar="IPSET|NETWORK",
+                   help=f"who may connect to --expose: a datacenter IP set or a network, repeatable (default: the IP set {CLIENT_IPSET})")
+    c.add_argument("--cpu", metavar="TYPE", help=f"CPU model (CPU_TYPE, now {CPU_TYPE}); host is the node's own CPU, a name like x86-64-v2-AES is a baseline")
+    c.add_argument("--node", metavar="NODE",
+                   help="start the container on this node, whatever START_NODE and the automatic choice say (it must be usable; see --dry-run)")
+    c.add_argument("--dry-run", action="store_true", help="say where and how the container would be made, and change nothing")
+    c.add_argument("--ip", default="dhcp")
+    c.add_argument("--cores", type=int, default=2)
+    c.add_argument("--memory", type=int, default=1024, metavar="MiB")
+    c.add_argument("--start", action="store_true")
+    c.set_defaults(storage_mac=None)
+    d = sub.add_parser("destroy", parents=[settings], help="remove a VM made by pve-ctr and, by default, its folder and data")
+    d.add_argument("vmid", type=int)
+    d.add_argument("--keep-folder", action="store_true", help="delete the VM only; its folder can be attached to a new VM")
+    d.add_argument("--yes", action="store_true", help="do not ask (needed when not at a terminal)")
+    v = sub.add_parser("vlan-guard", parents=[settings], help="pages when a guest NIC can use more than one VLAN; --alert for the timer")
+    v.add_argument("--alert", action="store_true")
+    v.add_argument("--allow", metavar="IDS", help="VM ids (comma separated) that may carry several VLANs (VLAN_GUARD_ALLOW)")
+    o = sub.add_parser("orphans", parents=[settings], help="folders without a VM; with --alert pages after a day, for the timer")
+    o.add_argument("--alert", action="store_true")
+    sub.add_parser("folders", parents=[settings], help="every folder, the VM that uses it, and orphans (folders without a VM)")
+    k = sub.add_parser("check", parents=[settings])
+    k.add_argument("vmid", type=int, nargs="?")
+    b = sub.add_parser("build", parents=[common, settings])
+    b.add_argument("archive")
+    b.add_argument("outdir")
+    b.add_argument("--storage-mac", help="address of the storage card the VM will be started with")
+
+    argv, cmd = sys.argv[1:], []
+    if "--" in argv:  # everything after -- replaces the image's Cmd
+        i = argv.index("--")
+        argv, cmd = argv[:i], argv[i + 1:]
+    opts = p.parse_args(argv)
+    opts.cmd = cmd
+    if hasattr(opts, "data_size"):  # a data disk only when asked for; otherwise create uses the cluster's NFS folder
+        opts.data_disk = opts.data_size is not None
+        opts.data_size = opts.data_size or 8
+    flags = {k: getattr(opts, f"set_{k}", None) for k in ("CEPHFS", "SUBVOLUME_GROUP", "STORAGE_VNET", "FW_GROUP", "STORAGE_GROUP",
+                                                          "STORAGE_ADDRESS", "STORAGE_NET", "NODE_EXCLUDE", "START_NODE", "CLIENT_IPSET")}
+    flags["DEFAULT_VNET"] = getattr(opts, "vnet", None)
+    flags["DEFAULT_QUOTA_GIB"] = getattr(opts, "quota", None)
+    flags["VLAN_GUARD_ALLOW"] = getattr(opts, "allow", None)
+    for item in getattr(opts, "set", None) or []:
+        key, sep, value = item.partition("=")
+        if not sep or key not in SETTING_KEYS:
+            die(f"--set {item!r}: expected KEY=value with KEY one of: {', '.join(SETTING_KEYS)}")
+        flags[key] = value
+    values, sources = apply_settings(flags)
+    if opts.action == "config":
+        print(ctrconf.describe(values, sources, "pve-ctr"))
+        sys.exit(0)
+    if hasattr(opts, "vnet"):
+        opts.vnet = DEFAULT_VNET
+    opts.storage_vnet = STORAGE_VNET
+
+    if os.geteuid() != 0:
+        die("must run as root (only root may set a VM's args)")
+    if opts.action == "check":
+        check(opts)
+    if opts.action == "quota":
+        quota_cmd(opts)
+    if opts.action == "folders":
+        folders_cmd(opts)
+    if opts.action == "orphans":
+        orphans_cmd(opts)
+    if opts.action == "vlan-guard":
+        vlan_guard_cmd(opts)
+    if opts.action == "destroy":
+        destroy_cmd(opts)
+    if opts.action == "logs":
+        logs_cmd(opts)
+    if opts.action == "ls":
+        ls_cmd(opts)
+    if opts.action == "rollback":
+        rollback_cmd(opts)
+        sys.exit(0)
+    if opts.action == "move":
+        try:
+            move_cmd(opts)
+        except subprocess.CalledProcessError as e:
+            die(f"{e.cmd[0]} failed with status {e.returncode}" + (f": {e.stderr.strip()}" if e.stderr else ""))
+        sys.exit(0)
+    if opts.action == "update":
+        try:
+            update_cmd(opts)
+        except subprocess.CalledProcessError as e:
+            die(f"{e.cmd[0]} failed with status {e.returncode}" + (f": {e.stderr.strip()}" if e.stderr else ""))
+        sys.exit(0)
+    if opts.action not in ("create", "build"):
+        sys.exit(0)  # every other command has finished; only these two go on to make a root disk
+    missing = [t for t in NEEDS if not shutil.which(t)]
+    if missing:
+        die(f"missing tools: {', '.join(missing)} (apt install skopeo umoci e2fsprogs)")
+    if not opts.name:
+        source = opts.image if opts.action == "create" else os.path.basename(opts.archive)
+        base = source.rsplit("/", 1)[-1].split(":")[0].split(".")[0]
+        opts.name = re.sub(r"[^a-z0-9-]+", "-", base.lower()).strip("-")[:63] or "ctr"
+    if not hostname_ok(opts.name):
+        die("--name must be a lower case host name")
+    try:
+        if opts.action == "create":
+            create(opts)
+        else:
+            os.makedirs(opts.outdir, exist_ok=True)
+            built = build(opts.archive, opts.outdir, opts)
+            with open(f"{opts.outdir}/args", "w") as f:
+                f.write(vm_args(built["config"], kernel_cmdline(argparse.Namespace(ip="dhcp", name=opts.name, nfs=opts.nfs))))
+    except subprocess.CalledProcessError as e:
+        die(f"{e.cmd[0]} failed with status {e.returncode}" + (f": {e.stderr.strip()}" if e.stderr else ""))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,204 @@
+qemu-server: add the QEMU microvm machine type (backend only)
+
+For qemu-server 9.2.24. Rebased and reworked from
+0001-pve-qemu-server-microvm.patch in
+https://github.com/credativ/FrOSCon2026-microvm (28bfcdd), MIT,
+Copyright (c) 2026 Alexander Wirt.
+
+Apply with: patch -p1 -d /usr/share/perl5
+
+--- a/PVE/QemuServer.pm
++++ b/PVE/QemuServer.pm
+@@ -1314,18 +1314,23 @@
+         $host_mtu_migration, # force this value for host_mtu, 0 means force absence of param
+     ) = @_;
+ 
++    my $microvm = PVE::QemuServer::Machine::machine_type_is_microvm($conf);
++    die "netdev $netid: machine type microvm only supports the virtio model\n"
++        if $microvm && $net->{model} ne 'virtio';
++
+     my $device = $net->{model};
+     if ($net->{model} eq 'virtio') {
+-        $device = 'virtio-net-pci';
++        $device = $microvm ? 'virtio-net-device' : 'virtio-net-pci';
+     }
+ 
+-    my $pciaddr = print_pci_addr("$netid", $arch);
++    my $pciaddr = $microvm ? '' : print_pci_addr("$netid", $arch);
+     my $tmpstr = "$device,mac=$net->{macaddr},netdev=$netid$pciaddr,id=$netid";
+     if ($net->{queues} && $net->{queues} > 1 && $net->{model} eq 'virtio') {
+         # Consider we have N queues, the number of vectors needed is 2 * N + 2, i.e., one per in
+         # and out of each queue plus one config interrupt and control vector queue
+         my $vectors = $net->{queues} * 2 + 2;
+-        $tmpstr .= ",vectors=$vectors,mq=on";
++        $tmpstr .= ",vectors=$vectors" if !$microvm; # MSI-X vectors are PCI only
++        $tmpstr .= ",mq=on";
+         if ($version_guard->(7, 1)) {
+             $tmpstr .= ",packed=on";
+         }
+@@ -3161,6 +3166,7 @@
+     my $machine_type = PVE::QemuServer::Machine::get_vm_machine($conf, $forcemachine);
+     my $machine_version = extract_version($machine_type, $kvmver);
+     $kvm //= 1 if is_native_arch($arch);
++    my $microvm = $machine_type eq 'microvm'; # no PCI bus, only virtio-mmio devices
+ 
+     $machine_version =~ m/(\d+)\.(\d+)/;
+     my ($machine_major, $machine_minor) = ($1, $2);
+@@ -3295,11 +3301,11 @@
+     }
+ 
+     my $max_scsihw = PVE::QemuServer::DriveDevice::get_max_scsihw_index($conf);
+-    if (my $bridges = get_pci_bridges($conf, $arch, $q35, $max_scsihw, $version_guard)) {
+-        push @$devices, $bridges->@*;
++    if (!$microvm) {
++        push @$devices, get_pci_bridges($conf, $arch, $q35, $max_scsihw, $version_guard)->@*;
+     }
+ 
+-    if ($conf->{vmgenid}) {
++    if ($conf->{vmgenid} && !$microvm) {
+         push @$devices, '-device', 'vmgenid,guid=' . $conf->{vmgenid};
+     }
+ 
+@@ -3317,6 +3323,8 @@
+         $tablet = 0 if $vga->{type} =~ m/^serial\d+$/; # disable if we use serial terminal (no vga card)
+     }
+ 
++    $tablet = 0 if $microvm;
++
+     if ($tablet) {
+         push @$devices, '-device', print_tabletdevice_full($conf, $arch) if $tablet;
+         my $kbd = print_keyboarddevice_full($conf, $arch);
+@@ -3551,8 +3559,9 @@
+ 
+     # enable balloon by default, unless explicitly disabled
+     if (!defined($conf->{balloon}) || $conf->{balloon}) {
+-        my $pciaddr = print_pci_addr("balloon0", $arch);
+-        my $ballooncmd = "virtio-balloon-pci,id=balloon0$pciaddr";
++        my $ballooncmd = $microvm
++            ? "virtio-balloon-device,id=balloon0"
++            : "virtio-balloon-pci,id=balloon0" . print_pci_addr("balloon0", $arch);
+         $ballooncmd .= ",free-page-reporting=on" if min_version($machine_version, 6, 2);
+         push @$devices, '-device', $ballooncmd;
+     }
+@@ -3750,7 +3759,7 @@
+     # example not the ones for the CPU if that is forced too, but the next migration target derives
+     # the hardware from the version recorded here.
+     my $machine_type_min = $machine_type;
+-    if (!$forcemachine) {
++    if (!$forcemachine && !$microvm) {
+         $machine_type_min =~ s/\+pve\d+$//;
+         $machine_type_min .= "+pve$required_pve_version";
+     }
+--- a/PVE/QemuServer/DriveDevice.pm
++++ b/PVE/QemuServer/DriveDevice.pm
+@@ -82,8 +82,9 @@
+ 
+     my $drive_id = PVE::QemuServer::Drive::get_drive_id($drive);
+     if ($drive->{interface} eq 'virtio') {
+-        my $pciaddr = print_pci_addr("$drive_id", $arch);
+-        $device = 'virtio-blk-pci';
++        my $microvm = $machine_type && $machine_type eq 'microvm';
++        my $pciaddr = $microvm ? '' : print_pci_addr("$drive_id", $arch);
++        $device = $microvm ? 'virtio-blk-device' : 'virtio-blk-pci';
+         # for the switch to -blockdev, there is no blockdev for 'none'
+         if (!$use_blockdev || $drive->{file} ne 'none') {
+             $device .= ",drive=drive-$drive_id";
+--- a/PVE/QemuServer/Machine.pm
++++ b/PVE/QemuServer/Machine.pm
+@@ -60,7 +60,7 @@
+         description => "Specifies the QEMU machine type.",
+         type => 'string',
+         pattern =>
+-            '(pc|pc(-i440fx)?-\d+(\.\d+)+(\+pve\d+)?(\.pxe)?|q35|pc-q35-\d+(\.\d+)+(\+pve\d+)?(\.pxe)?|virt(?:-\d+(\.\d+)+)?(\+pve\d+)?)',
++            '(pc|pc(-i440fx)?-\d+(\.\d+)+(\+pve\d+)?(\.pxe)?|q35|pc-q35-\d+(\.\d+)+(\+pve\d+)?(\.pxe)?|virt(?:-\d+(\.\d+)+)?(\+pve\d+)?|microvm)',
+         maxLength => 40,
+         format_description => 'machine type',
+         optional => 1,
+@@ -155,7 +155,7 @@
+ 
+     my $base_type = machine_base_type($machine_type);
+ 
+-Returns the base type of the machine, currently either C<i440fx>, C<q35> or C<virt>. A value must be
++Returns the base type of the machine, currently either C<i440fx>, C<q35>, C<virt> or C<microvm>. A value must be
+ passed in. Dies if the machine type cannot be determined, but should not happen if it is valid for
+ the C<$machine_fmt> schema.
+ 
+@@ -169,10 +169,19 @@
+     return 'q35' if $machine_type =~ m/q35/;
+     return 'i440fx' if $machine_type =~ m/^pc/;
+     return 'virt' if $machine_type =~ m/^virt/;
++    return 'microvm' if $machine_type eq 'microvm';
+ 
+     die "unable to determine machine base type '$machine_type'\n";
+ }
+ 
++sub machine_type_is_microvm {
++    my ($conf) = @_;
++
++    my $machine_conf = parse_machine($conf->{machine});
++    return 0 if !$machine_conf || !$machine_conf->{type};
++    return $machine_conf->{type} eq 'microvm' ? 1 : 0;
++}
++
+ sub machine_type_is_q35 {
+     my ($conf) = @_;
+ 
+@@ -190,6 +199,7 @@
+         hpet => 1,
+     },
+     virt => {},
++    microvm => {},
+ };
+ 
+ =head3 machine_supports_flag
+@@ -270,6 +280,10 @@
+ sub extract_version {
+     my ($machine_type, $kvmversion) = @_;
+ 
++    # QEMU has no versioned microvm types, so the version is always the installed one
++    $kvmversion //= PVE::QemuServer::Helpers::kvm_user_version()
++        if defined($machine_type) && $machine_type eq 'microvm';
++
+     my ($major, $minor, $pve);
+     ($major, $minor, $pve) = extract_version_parts($machine_type) if defined($machine_type);
+     if (defined($major) && defined($minor)) {
+@@ -448,7 +462,7 @@
+         }
+     }
+ 
+-    if ($machine !~ m/\+pve\d+?(?:\.pxe)?$/) {
++    if ($machine ne 'microvm' && $machine !~ m/\+pve\d+?(?:\.pxe)?$/) {
+         my $is_pxe = $machine =~ m/^(.*?)\.pxe$/;
+         $machine = $1 if $is_pxe;
+ 
+@@ -492,8 +506,8 @@
+ 
+     my $machine = $machine_conf->{type} || default_machine_for_arch($arch);
+ 
+-    if ($machine =~ /^virt/) {
+-        return; # virt machines are normally ARM64 ones which have no concept of s3/s4
++    if ($machine =~ /^(?:virt|microvm)/) {
++        return; # ARM64 virt and x86 microvm machines have no PM device to configure s3/s4 on
+     }
+ 
+     my $object = ($machine =~ m/q35/) ? "ICH9-LPC" : "PIIX4_PM";
+--- a/PVE/QemuServer/USB.pm
++++ b/PVE/QemuServer/USB.pm
+@@ -131,6 +131,8 @@
+ sub get_usb_controllers {
+     my ($conf, $arch, $machine_version) = @_;
+ 
++    return if PVE::QemuServer::Machine::machine_type_is_microvm($conf);
++
+     my $devices = [];
+     my $pciaddr = "";
+ 
+@@ -179,6 +181,8 @@
+ sub get_usb_devices {
+     my ($conf, $bootorder, $machine_version) = @_;
+ 
++    return if PVE::QemuServer::Machine::machine_type_is_microvm($conf);
++
+     my $devices = [];
+ 
+     my $ostype = $conf->{ostype};

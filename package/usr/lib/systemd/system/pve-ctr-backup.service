@@ -1,0 +1,10 @@
+[Unit]
+Description=pve-ctr: back up the container folders to the backup server
+After=network-online.target ceph.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/pve-ctr-backup run
+Nice=10
+IOSchedulingClass=idle

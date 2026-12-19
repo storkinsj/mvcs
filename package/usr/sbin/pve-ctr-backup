@@ -1,0 +1,272 @@
+#!/usr/bin/python3 -I
+"""Back up the data folders of pve-ctr containers to a Proxmox Backup Server, and restore them.
+
+  pve-ctr-backup check                       is the server reachable with these settings? (changes nothing)
+  pve-ctr-backup run [--only 122,s3] [--dry-run]
+                                             back up every container folder (or only those named by VM id or folder name)
+  pve-ctr-backup list [FOLDER]               the backups on the server
+  pve-ctr-backup restore FOLDER --to DIR [--snapshot TIME]
+                                             copy a backup into the new, empty directory DIR (the latest one by default)
+
+What it backs up: the folder of each container, the part a container keeps across restarts (a database's files, an object store's
+volumes). The root disk is not part of it: it is rebuilt from the image, and `vzdump` (a backup job) covers the VM's configuration.
+How it gets a consistent copy of a running container: it takes a CephFS snapshot of the folder (atomic, instant, free), reads the
+backup from the snapshot, and removes the snapshot afterwards. A database that is restored from such a copy recovers as it does after
+a power loss, which is what a database is built to survive; for a second, logical copy of a database take a dump as well.
+
+Each folder is one backup group on the server, host/pve-ctr-<folder>, deduplicated, so a daily run of a folder that barely changed
+sends almost nothing. After a successful backup the group is pruned to BACKUP_KEEP_DAILY daily and BACKUP_KEEP_WEEKLY weekly copies.
+
+Settings: BACKUP_REPOSITORY, BACKUP_PASSWORD_FILE, BACKUP_FINGERPRINT, BACKUP_NAMESPACE, BACKUP_KEEP_DAILY, BACKUP_KEEP_WEEKLY,
+BACKUP_TIMEOUT_MIN, and the CephFS ones (CEPHFS, SUBVOLUME_GROUP): --set KEY=value, environment PVE_CTR_KEY, /etc/pve-ctr.conf.
+The password never appears on a command line; it is passed to the backup client in its environment.
+Run it from one node only (the timer, pve-ctr-backup.timer, is not enabled by the package): the folders are in the cluster file
+system, so any node can do it.
+"""
+import argparse
+import datetime
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+sys.path.insert(0, os.environ.get("PVE_CTR_LIB", "/usr/lib/pve-microvm"))
+import ctrconf  # noqa: E402
+
+CLIENT = "proxmox-backup-client"
+MOUNT_ROOT = "/run/pve-ctr-backup"
+NOTIFY = "/usr/lib/pve-microvm/notify-pve"
+PREFIX = "pve-ctr-"
+SNAP_PREFIX = "pvectr-bk-"
+
+
+def die(message):
+    print(f"pve-ctr-backup: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def sh(cmd, env=None, timeout=None, check=True):
+    """Run a command; a replaceable seam for the tests."""
+    return subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=timeout, check=check)
+
+
+class Backup:
+    def __init__(self, values, run=sh):
+        self.v, self.run = values, run
+
+    # ---- the backup server
+    def env(self):
+        v = self.v
+        if not v["BACKUP_REPOSITORY"]:
+            die("BACKUP_REPOSITORY is not set (pve-ctr-backup --set BACKUP_REPOSITORY=user@realm!token@server:datastore, "
+                "or in /etc/pve-ctr.conf)")
+        env = dict(os.environ, PBS_REPOSITORY=v["BACKUP_REPOSITORY"])
+        if v["BACKUP_PASSWORD_FILE"]:
+            try:
+                with open(v["BACKUP_PASSWORD_FILE"]) as f:
+                    env["PBS_PASSWORD"] = f.read().strip()
+            except OSError as e:
+                die(f"cannot read BACKUP_PASSWORD_FILE: {e}")
+        if v["BACKUP_FINGERPRINT"]:
+            env["PBS_FINGERPRINT"] = v["BACKUP_FINGERPRINT"]
+        return env
+
+    def client(self, *args, timeout=None, check=True):
+        ns = ["--ns", self.v["BACKUP_NAMESPACE"]] if self.v["BACKUP_NAMESPACE"] else []
+        return self.run([CLIENT, *args, *ns], env=self.env(), timeout=timeout, check=check)
+
+    # ---- the folders
+    def ceph(self, *args, check=True):
+        return self.run(["ceph", "fs", *args], check=check)
+
+    def folders(self):
+        r = self.ceph("subvolume", "ls", self.v["CEPHFS"], "--group_name", self.v["SUBVOLUME_GROUP"])
+        return sorted(item["name"] for item in json.loads(r.stdout or "[]"))
+
+    def monitors(self):
+        r = self.run(["ceph", "mon", "dump", "-f", "json"])
+        return ",".join(m["public_addrs"]["addrvec"][0]["addr"].rsplit(":", 1)[0] for m in json.loads(r.stdout)["mons"])
+
+    @staticmethod
+    def group(folder):
+        return f"host/{PREFIX}{folder}"
+
+    def pick(self, only):
+        """The folders to back up: all of them, or those named by folder name or by VM id (the folder name starts with it)."""
+        every = self.folders()
+        if not only:
+            return every
+        chosen = [f for f in every if any(f == o or f.split("-", 1)[0] == o for o in only)]
+        unknown = [o for o in only if not any(f == o or f.split("-", 1)[0] == o for f in every)]
+        if unknown:
+            die(f"no folder for: {', '.join(unknown)} (folders: {', '.join(every) or 'none'})")
+        return chosen
+
+    # ---- one folder
+    def backup_folder(self, folder):
+        """Snapshot, back up from the snapshot, prune, clean up. Returns (ok, message)."""
+        v = self.v
+        snap = SNAP_PREFIX + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        mount = os.path.join(MOUNT_ROOT, folder)
+        mounted = False
+        made = False
+        started = datetime.datetime.now()
+        try:
+            self.ceph("subvolume", "snapshot", "create", v["CEPHFS"], folder, snap, "--group_name", v["SUBVOLUME_GROUP"])
+            made = True
+            os.makedirs(mount, exist_ok=True)
+            # the snapshot lives in the folder's directory above the subvolume's own one, so that is what gets mounted
+            self.run(["mount", "-t", "ceph", f"{self.monitors()}:/volumes/{v['SUBVOLUME_GROUP']}/{folder}", mount,
+                      "-o", f"name=admin,fs={v['CEPHFS']},ro"])
+            mounted = True
+            inside = [d for d in sorted(os.listdir(os.path.join(mount, ".snap", snap))) if not d.startswith(".")]
+            if len(inside) != 1:
+                return False, f"expected one directory in the snapshot, found {inside}"
+            source = os.path.join(mount, ".snap", snap, inside[0])
+            self.client("backup", f"folder.pxar:{source}", "--backup-type", "host", "--backup-id", PREFIX + folder,
+                        timeout=v["BACKUP_TIMEOUT_MIN"] * 60)
+            pruned = self.client("prune", self.group(folder), "--keep-daily", str(v["BACKUP_KEEP_DAILY"]),
+                                 "--keep-weekly", str(v["BACKUP_KEEP_WEEKLY"]), check=False)
+            note = "" if pruned.returncode == 0 else f"; backed up, but pruning failed: {(pruned.stderr or '').strip()[-200:]}"
+            took = (datetime.datetime.now() - started).total_seconds()
+            return pruned.returncode == 0, f"backed up in {took:.0f} s{note}"
+        except subprocess.TimeoutExpired:
+            return False, f"gave up after {v['BACKUP_TIMEOUT_MIN']} minutes"
+        except subprocess.CalledProcessError as e:
+            return False, f"{e.cmd[0]} failed with status {e.returncode}: {((e.stderr or e.stdout or '').strip())[-300:]}"
+        except OSError as e:
+            return False, str(e)
+        finally:
+            if mounted:
+                self.run(["umount", mount], check=False)
+            if os.path.isdir(mount):
+                try:
+                    os.rmdir(mount)
+                except OSError:
+                    pass
+            if made:
+                self.ceph("subvolume", "snapshot", "rm", v["CEPHFS"], folder, snap, "--group_name", v["SUBVOLUME_GROUP"],
+                          check=False)
+
+    # ---- what the server holds
+    def snapshots(self, folder):
+        """[(snapshot path, time)] of a folder's backups, oldest first."""
+        r = self.client("snapshot", "list", self.group(folder), "--output-format", "json")
+        found = []
+        for s in json.loads(r.stdout or "[]"):
+            when = datetime.datetime.fromtimestamp(s["backup-time"], datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            found.append((f"{self.group(folder)}/{when}", when))
+        return sorted(found, key=lambda x: x[1])
+
+
+def alert(text):
+    if os.path.exists(NOTIFY):
+        subprocess.run([NOTIFY, text], capture_output=True, text=True)
+
+
+def run_cmd(b, opts):
+    only = [o.strip() for o in (opts.only or "").split(",") if o.strip()]
+    chosen = b.pick(only)
+    if not chosen:
+        print("no container folders")
+        return 0
+    if opts.dry_run:
+        print("dry run: would back up " + ", ".join(chosen) + f" to {b.v['BACKUP_REPOSITORY']}; nothing was changed")
+        return 0
+    failed = []
+    for folder in chosen:
+        ok, message = b.backup_folder(folder)
+        print(f"{'ok  ' if ok else 'FAIL'} {folder}: {message}", flush=True)
+        if not ok:
+            failed.append(f"{folder}: {message}")
+    if failed:
+        alert(f"pve-ctr-backup on {os.uname().nodename}: {len(failed)} of {len(chosen)} folder backups failed:\n" + "\n".join(failed))
+        return 1
+    return 0
+
+
+def list_cmd(b, opts):
+    for folder in ([opts.folder] if opts.folder else b.folders()):
+        shots = b.snapshots(folder)
+        print(f"{folder}: {len(shots)} backups" + (f", latest {shots[-1][1]}" if shots else ""))
+        if opts.folder:
+            for _, when in shots:
+                print(f"  {when}")
+    return 0
+
+
+def restore_cmd(b, opts):
+    shots = b.snapshots(opts.folder)
+    if not shots:
+        die(f"no backups of {opts.folder} on the server")
+    if opts.snapshot:
+        chosen = [s for s in shots if s[1] == opts.snapshot]
+        if not chosen:
+            die(f"no backup of {opts.folder} at {opts.snapshot}; `pve-ctr-backup list {opts.folder}` shows the times")
+        path = chosen[0][0]
+    else:
+        path = shots[-1][0]
+    if os.path.exists(opts.to) and (not os.path.isdir(opts.to) or os.listdir(opts.to)):
+        die(f"{opts.to} exists and is not an empty directory; restore into a new one and copy from there")
+    os.makedirs(opts.to, exist_ok=True)
+    b.client("restore", path, "folder.pxar", opts.to)
+    print(f"restored {path} into {opts.to}")
+    print("to put it back into a container folder, stop the container and copy it over the folder's contents; the owner and\n"
+          "permissions are kept (restore as root)")
+    return 0
+
+
+def check_cmd(b, opts):
+    problems = []
+    if not shutil.which(CLIENT):
+        problems.append(f"{CLIENT} is not installed")
+    for tool in ("ceph", "mount"):
+        if not shutil.which(tool):
+            problems.append(f"{tool} is not installed")
+    if problems:
+        die("; ".join(problems))
+    r = b.client("list", "--output-format", "json", check=False)  # the groups: needs the login and the certificate to be right
+    if r.returncode != 0:
+        die("cannot use the server: " + ((r.stderr or r.stdout or "").strip()[-300:] or f"status {r.returncode}"))
+    print(f"server {b.v['BACKUP_REPOSITORY'].rsplit('@', 1)[-1]}: reachable; folders: {', '.join(b.folders()) or 'none'}")
+    return 0
+
+
+def main(argv=None):
+    p = ctrconf.PagedParser(prog="pve-ctr-backup", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--set", action="append", default=[], metavar="KEY=value", help="a setting for this run only")
+    sub = p.add_subparsers(dest="action", required=True, metavar="COMMAND")
+    sub.add_parser("check", help="is the server reachable with these settings?")
+    r = sub.add_parser("run", help="back up the container folders")
+    r.add_argument("--only", metavar="LIST", help="VM ids or folder names, comma separated")
+    r.add_argument("--dry-run", action="store_true")
+    ls = sub.add_parser("list", help="the backups on the server")
+    ls.add_argument("folder", nargs="?")
+    rs = sub.add_parser("restore", help="copy a backup into a new, empty directory")
+    rs.add_argument("folder")
+    rs.add_argument("--to", required=True, metavar="DIR")
+    rs.add_argument("--snapshot", metavar="TIME", help="a time from `list FOLDER`, e.g. 2026-12-19T02:42:03Z (default: the latest)")
+    opts = p.parse_args(argv)
+    flags = {}
+    for item in opts.set:
+        key, sep, value = item.partition("=")
+        if not sep or key not in ctrconf.BY_KEY:
+            die(f"--set {item!r}: expected KEY=value with KEY one of the settings `pve-ctr config` lists")
+        flags[key] = value
+    try:
+        values, _ = ctrconf.resolve(flags)
+    except ctrconf.ConfigError as e:
+        die(str(e))
+    if os.geteuid() != 0:
+        die("must run as root (it mounts the file system and reads the server password)")
+    b = Backup(values)
+    try:
+        code = {"run": run_cmd, "list": list_cmd, "restore": restore_cmd, "check": check_cmd}[opts.action](b, opts)
+    except subprocess.CalledProcessError as e:
+        die(f"{e.cmd[0]} failed with status {e.returncode}: {((e.stderr or e.stdout or '').strip())[-300:]}")
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()
