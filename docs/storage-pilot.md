@@ -540,7 +540,9 @@ recovered on the new node's NFS server, and then continued with every write pres
 A live move that fails is a guest that was not started on the start node. The target's QEMU logs `Failed to set special registers:
 Invalid argument` and the guest is lost. This happened in testing to a container that `pve-ctr update` had restarted on a stronger node.
 Anything that starts a guest elsewhere breaks the rule for that guest: `--node`, a restart by `pve-ctr update` on a stronger node, an
-offline `pve-ctr move` to one, an HA restart. `pve-ctr` does not yet put such a guest back on the start node.
+offline `pve-ctr move` to one, an HA restart. `pve-ctr update` and `pve-ctr move` print a warning on stderr when a running `host`-CPU
+container will start on a node other than `START_NODE` (also in `move --dry-run`); they never block, because a container may
+legitimately need the features of a stronger CPU and stay there. A container with a named CPU model, or no `START_NODE`, gets no warning.
 
 Help works like a man page: `--help` of `pve-ctr`, `pve-ctr-setup` and `pve-ctr-networks`, and of every subcommand, opens in a pager (`PAGER`, else
 `less -R`) when it is longer than the terminal. Arrows and Page Up/Down scroll, `/word` searches, `q` returns to the shell and leaves the screen as it was,

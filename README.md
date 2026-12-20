@@ -61,7 +61,8 @@ backup server) in `/etc/pve-ctr.conf`: the file lists every setting, commented o
   weaker one: the target's QEMU fails to resume it and the guest is lost. A container with an NFS volume stops doing I/O for about a
   minute after a live move while its NFS client recovers (63 s measured), then carries on without losing writes.
   `pve-ctr move` stops the container, moves it offline and starts it on the target, which is safe whatever the CPUs, but the guest
-  then has the target's CPU features.
+  then has the target's CPU features. `pve-ctr update` and `pve-ctr move` warn when a running container will start away from
+  `START_NODE`; they never block. `--cpu` and `CPU_TYPE` can name another CPU model for a container that needs one.
 - **A QEMU bug with 2048 MB guests.** QEMU's microvm machine can load the initramfs over the ACPI tables (QEMU issue 3454). The build
   pads `ctr-init.gz` to a whole number of pages to avoid it; if you replace that file, keep its size a multiple of 4096
   (`docs/storage-pilot.md`, "The initramfs is padded").

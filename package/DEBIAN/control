@@ -1,5 +1,5 @@
 Package: pve-microvm-local
-Version: 0.25.1
+Version: 0.25.2
 Architecture: all
 Maintainer: Greg Christopher <storkinsj@users.noreply.github.com>
 Depends: qemu-server, patch, perl, python3, skopeo, umoci, e2fsprogs

@@ -976,6 +976,30 @@ def ctr_state(vmid):
                 unused=dict(re.findall(r"^(unused\d+): ([^,\s]+)", text, re.M)))
 
 
+def off_start_node_warning(start_node, node, cpu):
+    """The warning for a container that starts on `node` when START_NODE is `start_node`, or None. Only a `host` CPU is affected:
+    that guest has the features of the node it starts on, and a live move to a weaker CPU fails. It is a warning, never a block."""
+    if not start_node or node == start_node or not (cpu == "host" or cpu.startswith("host,")):
+        return None
+    return (f"warning: the container will start on {node}, not on START_NODE {start_node}. With cpu: host its guest then has {node}'s "
+            f"CPU features and cannot be moved live to a node with a weaker CPU (an offline `pve-ctr move` always works). "
+            f"Nothing is blocked.")
+
+
+def vm_cpu(vmid):
+    m = re.search(r"^cpu: (\S+)", output("qm", "config", str(vmid), "--current"), re.M)
+    return m[1] if m else ""
+
+
+def warn_if_off_start_node(vmid, node, running=None):
+    """Print the warning when this container is running (or about to be started) away from START_NODE."""
+    if running is None:
+        running = "status: running" in output("qm", "status", str(vmid))
+    text = off_start_node_warning(START_NODE, node, vm_cpu(vmid)) if running else None
+    if text:
+        print(text, file=sys.stderr)
+
+
 def stop_vm(vmid, timeout):
     """Shut the VM down (hard stop after `timeout`) and wait until it is stopped. Returns whether it was running."""
     if "status: running" not in output("qm", "status", str(vmid)):
@@ -1045,6 +1069,7 @@ def network_only(opts, st):
     if notes.get("pve-ctr previous args"):
         previous = dict(digest=notes.get("pve-ctr previous digest", "unknown"), volume=notes.get("pve-ctr previous volume", ""),
                         args=with_cmdline(base64.b64decode(notes["pve-ctr previous args"]).decode(), cmdline))
+    warn_if_off_start_node(opts.vmid, socket.gethostname())
     was_running = stop_vm(opts.vmid, config.get("stop_timeout", 30) + 30)
     run("qm", "set", str(opts.vmid), "--args", new_args, "--description",
         notes_text(notes.get("pve-ctr image", ""), notes.get("pve-ctr digest", "unknown"), previous), stdout=subprocess.DEVNULL)
@@ -1081,6 +1106,7 @@ def restart_only(opts, st):
     if notes.get("pve-ctr previous args"):
         previous = dict(digest=notes.get("pve-ctr previous digest", "unknown"), volume=notes.get("pve-ctr previous volume", ""),
                         args=with_config(base64.b64decode(notes["pve-ctr previous args"]).decode(), change))
+    warn_if_off_start_node(opts.vmid, socket.gethostname())
     was_running = stop_vm(opts.vmid, config.get("stop_timeout", 30) + 30)
     run("qm", "set", str(opts.vmid), "--args", new_args, "--description",
         notes_text(notes.get("pve-ctr image", ""), notes.get("pve-ctr digest", "unknown"), previous), stdout=subprocess.DEVNULL)
@@ -1164,6 +1190,7 @@ def update_cmd(opts):
             if opts.ip:
                 cmdline = kernel_cmdline(argparse.Namespace(ip=opts.ip, name=again.name, nfs="storage" in config))
             new_args = vm_args(new_config, cmdline)
+            warn_if_off_start_node(opts.vmid, socket.gethostname())
             was_running = stop_vm(opts.vmid, config.get("stop_timeout", 30) + 30)
             kept = notes.get("pve-ctr previous volume")
             for key, volume in st["unused"].items():  # only one earlier root disk is kept: the one from the update before this
@@ -1221,9 +1248,11 @@ def move_cmd(opts):
         die(f"refusing to move VM {opts.vmid} to {opts.node}:\n  - " + "\n  - ".join(dict.fromkeys(problems)))
     running = "status: running" in output("qm", "status", str(opts.vmid))
     if opts.dry_run:
+        warn_if_off_start_node(opts.vmid, opts.node, running)
         print(f"dry run: would {'stop VM ' + str(opts.vmid) + ', ' if running else ''}move it from {here} to {opts.node}"
               + (" and start it there" if running else " (it is stopped and stays stopped)") + "; nothing was changed")
         return
+    warn_if_off_start_node(opts.vmid, opts.node, running)
     stop_vm(opts.vmid, st["config"].get("stop_timeout", 30) + 30)
     try:
         run("qm", "migrate", str(opts.vmid), opts.node)
@@ -1256,6 +1285,7 @@ def rollback_cmd(opts):
     if not volume or not blob or volume not in st["unused"].values():
         die(f"VM {opts.vmid} has no earlier root disk to go back to (an update keeps one)")
     previous_args = base64.b64decode(blob).decode()
+    warn_if_off_start_node(opts.vmid, socket.gethostname())
     was_running = stop_vm(opts.vmid, st["config"].get("stop_timeout", 30) + 30)
     run("qm", "set", str(opts.vmid), "--virtio0", f"{volume},ro=1", "--args", previous_args,
         "--description", notes_text(notes.get("pve-ctr image", ""), notes.get("pve-ctr previous digest", "unknown"),

@@ -759,6 +759,8 @@ def qm_render():
              "name: pg", "tags: ctr"]
     if vm.get("lock"):
         lines.append(f"lock: {vm['lock']}")
+    if vm.get("cpu"):
+        lines.append(f"cpu: {vm['cpu']}")
     lines += [f"{k}: {v}" for k, v in sorted(vm["unused"].items())]
     return "\n".join(lines) + "\n"
 
@@ -1058,6 +1060,35 @@ with tempfile.TemporaryDirectory() as d:
     expect("the same policy again does nothing", "nothing to do" in update(restart="on-failure", restart_delay=10) and not [c for c in qm_log if c[1] in ("set", "shutdown")])
     update(restart="no")
     expect("--restart no goes back and forgets the delay", ctr.ctr_state(9)["config"]["restart"] == "no" and "restart_delay" not in ctr.ctr_state(9)["config"])
+    # the warning for a container that restarts away from START_NODE: a warning only, never a block
+    w = ctr.off_start_node_warning
+    expect("no START_NODE, or already on it, or a named CPU model: nothing to warn about",
+           w("", "n1", "host") is None and w("n1", "n1", "host") is None and w("n0", "n1", "x86-64-v2-AES") is None and w("n0", "n1", "") is None)
+    expect("a host CPU away from START_NODE is warned about, naming both nodes and saying nothing is blocked",
+           "n1" in w("n0", "n1", "host") and "n0" in w("n0", "n1", "host") and "Nothing is blocked" in w("n0", "n1", "host")
+           and w("n0", "n1", "host,flags=+aes") is not None)
+    real_start = ctr.START_NODE
+    ctr.START_NODE = "n0"
+    vm["cpu"] = "host"
+    qm_log.clear()
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        out = update(restart="on-failure")
+    expect("update --restart on a node that is not START_NODE warns on stderr and still does the update",
+           "START_NODE n0" in err.getvalue() and "restart policy on-failure" in out and vm["running"]
+           and ctr.ctr_state(9)["config"]["restart"] == "on-failure")
+    vm["running"] = False
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        update(restart="always")
+    expect("a stopped container that stays stopped is not warned about", err.getvalue() == "")
+    vm["running"] = True
+    vm["cpu"] = "x86-64-v2-AES"
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        update(restart="no")
+    expect("a container with a named CPU model is not warned about", err.getvalue() == "")
+    vm.pop("cpu"); ctr.START_NODE = real_start
     update(restart="always")
     ctr.build = fake_build("sha256:ccc")
     ctr.pull = lambda ref, vmid: tempfile.mkstemp(dir=d)[1]
@@ -1253,6 +1284,26 @@ with tempfile.TemporaryDirectory() as d:
             return str(e) + buf.getvalue()
         return buf.getvalue()
 
+    real_start = ctr.START_NODE
+    ctr.START_NODE = "n1"  # the weakest node; this container is on it and is being moved to a stronger one
+    new_vm(); vm["cpu"] = "host"; qm_log.clear(); where.clear(); where["on"] = "n1"
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        out = move()
+    expect("moving a host-CPU container away from START_NODE warns about the target and still moves it",
+           "will start on n2, not on START_NODE n1" in err.getvalue() and where["on"] == "n2" and "running on n2" in out)
+    new_vm(); vm["cpu"] = "host"; qm_log.clear(); where["on"] = "n1"
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        move(dry=True)
+    expect("a dry run warns too and changes nothing", "START_NODE n1" in err.getvalue() and where["on"] == "n1"
+           and not [c for c in qm_log if c[0] == "qm" and c[1] in ("shutdown", "migrate")])
+    new_vm(running=False); vm["cpu"] = "host"; where["on"] = "n1"
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        move()
+    expect("a stopped container that is moved and stays stopped is not warned about", err.getvalue() == "")
+    ctr.START_NODE = real_start
     new_vm(); qm_log.clear(); where.clear(); where["on"] = "n1"
     out = move()
     names = [(c[1] if c[0] == "qm" else c[4] + " " + c[5]) for c in qm_log if c[0] in ("qm", "ssh") and c[1] != "status"]
