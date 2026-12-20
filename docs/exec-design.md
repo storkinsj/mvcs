@@ -21,10 +21,9 @@ On a spare 512 MB container with a vsock device added to its QEMU arguments:
 - From the node, `connect(AF_VSOCK, (<VMID>, port))` reaches the guest: with no listener the answer is `ECONNRESET`. A CID that
   does not exist answers `ENODEV`. So the transport works end to end and only the guest side is missing.
 
-Not checked yet, and the first thing to check before building anything else: **live migration of a guest that has the vsock
-device.** The container system relies on live moves toward the start node's other nodes (see `docs/storage-pilot.md`, "CPU model").
-If QEMU refuses to migrate a guest with `vhost-vsock-device`, exec must be an option that costs the ability to live-migrate, and
-the design below changes (see "Open questions").
+Live migration works with the device. A 2048 MB `cpu: host` container that started on the start node was live-migrated to another
+node and back (8 s and 7 s, 12 ms downtime); after each move the device was present on the new node with the same CID and a vsock
+connection from that node reached the guest. Not yet tested: a move while an exec session is open (see "Tests").
 
 ## Transport: vsock
 
@@ -102,8 +101,8 @@ and cgroup, applies its capabilities and seccomp, and uses its user and environm
 
 Per the project rule that every setting is both a flag and a setting:
 
-- `EXEC` in `/etc/pve-ctr.conf` (`yes` or `no`) and `--exec` / `--no-exec` on `pve-ctr create`: whether new containers get the
-  device and a token.
+- `EXEC` in `/etc/pve-ctr.conf` (`yes` or `no`, default `yes`) and `--exec` / `--no-exec` on `pve-ctr create`: whether new
+  containers get the device and a token.
 - `pve-ctr update VMID --exec` adds the device and token to an existing container, and `--no-exec` removes them. QEMU on a microvm
   does not hot-plug, so either one restarts the container once, like `--restart` does, and warns when the container will start away
   from `START_NODE`.
@@ -119,10 +118,9 @@ Per the project rule that every setting is both a flag and a setting:
   resize, a command killed by a signal, a refused token, many sessions at once, a session during `pve-ctr update`, and live
   migration of a container with the device while a session is open.
 
-## Open questions
+## Decisions
 
-1. **Live migration with the device** (see "What was checked"). If it is refused, options are: make exec off by default and say
-   that enabling it costs live moves; or use a different transport for guests that must stay live-migratable.
-2. **Default.** Should `EXEC` default to `yes`? It costs one device per container and a restart for containers that existed
-   before; the token and host-only vsock keep it from widening access, but a site may want it off.
-3. **First version scope.** Everything above except a detached mode and attach to the main process. Say if either is wanted first.
+- Live migration with the device works (tested), so exec does not cost live moves.
+- `EXEC` defaults to `yes`. A site that does not want it sets `EXEC=no` or passes `--no-exec`. Containers that existed before get
+  it with `pve-ctr update VMID --exec` and one restart; nothing changes for them until then.
+- The first version has no detached mode and no attach to the container's main process.
