@@ -827,12 +827,13 @@ def fake_build(digest, env_extra=()):
     return build
 
 
-def update(vmid=9, image=None, env=(), force=False, cmd=(), ip=None, expose=(), sources=(), restart=None, restart_delay=None):
+def update(vmid=9, image=None, env=(), force=False, cmd=(), ip=None, expose=(), sources=(), restart=None, restart_delay=None, exec_=None):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         try:
             ctr.update_cmd(argparse.Namespace(vmid=vmid, image=image, env=list(env), force=force, cmd=list(cmd), ip=ip,
-                                     expose=list(expose), sources=list(sources), restart=restart, restart_delay=restart_delay))
+                                     expose=list(expose), sources=list(sources), restart=restart, restart_delay=restart_delay,
+                                     set_EXEC=exec_))
         except SystemExit as e:
             return f"exit: {e}"
     return out.getvalue()
@@ -1098,12 +1099,51 @@ with tempfile.TemporaryDirectory() as d:
                      ("with --env", dict(restart="always", env=["A=b"])), ("a delay alone", dict(restart_delay=5))):
         qm_log.clear()
         expect(f"--restart {what} is refused before anything is stopped", update(**kw).startswith("exit:") and not [c for c in qm_log if c[1] in ("shutdown", "set")])
+    # --exec: a token in the container's configuration and a vsock device whose address is the VMID
+    dev = "-device vhost-vsock-device,guest-cid=9"
+    expect("a container made before exec has neither a token nor the device", "exec_token" not in ctr.ctr_state(9)["config"] and dev not in vm["args"])
+    update(force=True)
+    expect("an image update does not give such a container exec", "exec_token" not in ctr.ctr_state(9)["config"] and dev not in vm["args"])
+    qm_log.clear()
+    out = update(exec_="yes")
+    tok = ctr.ctr_state(9)["config"].get("exec_token")
+    expect("update --exec yes adds a 32-character token and the device, restarts once and changes nothing else",
+           tok and len(tok) == 32 and vm["args"].endswith(" " + dev) and "exec on" in out and vm["running"]
+           and ctr.ctr_state(9)["config"]["restart"] == "always" and [c[1] for c in qm_log if c[1] in ("shutdown", "start")] == ["shutdown", "start"])
+    qm_log.clear()
+    expect("exec already on is left alone", "nothing to do" in update(exec_="yes") and not [c for c in qm_log if c[1] in ("set", "shutdown")]
+           and ctr.ctr_state(9)["config"]["exec_token"] == tok)
+    update(force=True)
+    expect("an image update keeps the token and the device", ctr.ctr_state(9)["config"].get("exec_token") == tok and vm["args"].count(dev) == 1)
+    update(exec_="no")
+    expect("update --exec no removes both", "exec_token" not in ctr.ctr_state(9)["config"] and dev not in vm["args"])
+    update(exec_="yes")
+    expect("exec on again makes a new token", ctr.ctr_state(9)["config"].get("exec_token") not in (None, tok))
+    for what, kw in (("an image change", dict(exec_="yes", image="x")), ("--ip", dict(exec_="no", ip="dhcp")), ("--env", dict(exec_="no", env=["A=b"]))):
+        qm_log.clear()
+        expect(f"--exec with {what} is refused before anything is stopped", update(**kw).startswith("exit:") and not [c for c in qm_log if c[1] in ("shutdown", "set")])
+    try:
+        ctr.ctrconf.yes_or_no("maybe")
+        maybe_refused = False
+    except ValueError:
+        maybe_refused = True
+    expect("--exec takes yes or no", ctr.ctrconf.yes_or_no("on") == "yes" and ctr.ctrconf.yes_or_no("No") == "no" and maybe_refused)
     ctr.pull = lambda *a: (_ for _ in ()).throw(AssertionError("no pull expected"))
 
 image = {"config": {"Entrypoint": ["x"], "Cmd": []}}
 mk = lambda **kw: ctr.container_config(image, argparse.Namespace(volume=[], env=[], cmd=[], name="x", stop_timeout=30, nfs=None, storage_ip=None,
                                                                  folder=None, quota=None, data_size=1, keep_data=True, **kw))
 expect("a new container's config says restart no unless asked", mk()["restart"] == "no" and "restart_delay" not in mk())
+real_exec = ctr.EXEC
+ctr.EXEC = "yes"
+expect("with EXEC=yes (the default) a new container gets a random token, a different one each time",
+       len(mk()["exec_token"]) == 32 and mk()["exec_token"] != mk()["exec_token"])
+expect("the vsock device is added with the VMID as its address, only when there is a token",
+       ctr.vm_args(mk(), "c", 123).endswith(" -device vhost-vsock-device,guest-cid=123")
+       and "vhost-vsock" not in ctr.vm_args(mk(), "c") and "vhost-vsock" not in ctr.vm_args({**mk(), "exec_token": ""}, "c", 123))
+ctr.EXEC = "no"
+expect("EXEC=no makes containers without a token", "exec_token" not in mk())
+ctr.EXEC = real_exec
 expect("create --restart and --restart-delay reach the container config",
        mk(restart="always", restart_delay=9)["restart"] == "always" and mk(restart="always", restart_delay=9)["restart_delay"] == 9)
 
@@ -1468,3 +1508,63 @@ expect("--set with an unknown name is refused and lists the names", "expected KE
 expect("--set without a value is refused", "expected KEY=value" in config_with("--set", "START_NODE"))
 for sc in ("update", "rollback", "move"):
     expect(f"pve-ctr {sc} takes the setting flags too", "--set KEY=value" in run_main(sc, "--help"))
+
+
+# pve-ctr exec: what the command decides before and after the protocol (the protocol itself is in pve-ctr-exec-checks.py)
+class Sock:
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+
+def exec_run(vmid=9, command=("true",), tty=False, interactive=False, where="n1", token="tok", running=True, env=(), session=lambda *a, **k: 0,
+             connect=lambda cid: Sock(), argv=("pve-ctr", "exec", "9")):
+    saved = (ctr.cluster_vms, ctr.config_of, ctr.ctr_state, ctr.output, ctr.subprocess.run, ctr.ctrexec.connect, ctr.ctrexec.session,
+             ctr.socket.gethostname, ctr.sys.argv, ctr.sys.stdin.isatty)
+    calls = {}
+    ctr.cluster_vms = lambda: {9: (where, "text")}
+    ctr.config_of = lambda text: {"restart": "no"}
+    ctr.ctr_state = lambda v: {"config": ({"exec_token": token} if token else {})}
+    ctr.output = lambda *c: "status: running\n" if running else "status: stopped\n"
+    ctr.subprocess.run = lambda cmd, **k: (calls.setdefault("ssh", cmd), argparse.Namespace(returncode=5))[1]
+    ctr.ctrexec.connect = connect
+    ctr.ctrexec.session = lambda sock, req, **k: (calls.update(request=req, session=k), session(sock, req, **k))[1]
+    ctr.socket.gethostname = lambda: "n1"
+    ctr.sys.argv = list(argv)
+    ctr.sys.stdin.isatty = lambda: True
+    err = io.StringIO()
+    code = None
+    try:
+        with contextlib.redirect_stderr(err):
+            ctr.exec_cmd(argparse.Namespace(vmid=vmid, cmd=list(command), tty=tty, interactive=interactive, env=list(env), workdir="/w", user="u"))
+    except SystemExit as e:
+        code = e.code
+    finally:
+        (ctr.cluster_vms, ctr.config_of, ctr.ctr_state, ctr.output, ctr.subprocess.run, ctr.ctrexec.connect, ctr.ctrexec.session,
+         ctr.socket.gethostname, ctr.sys.argv, ctr.sys.stdin.isatty) = saved
+    return code, err.getvalue(), calls
+
+
+code, err, calls = exec_run(command=())
+expect("exec without a command says to give one after --", "no command" in str(code))
+code, err, calls = exec_run(token=None)
+expect("exec on a container made without exec says how to turn it on", "update 9 --exec yes" in str(code))
+code, err, calls = exec_run(running=False)
+expect("exec on a stopped container says so", "not running" in str(code))
+code, err, calls = exec_run(session=lambda *a, **k: 42)
+expect("the command's own exit status is pve-ctr's", code == 42 and calls["request"]["token"] == "tok" and calls["request"]["argv"] == ["true"]
+       and calls["request"]["cwd"] == "/w" and calls["request"]["user"] == "u")
+code, err, calls = exec_run(interactive=False)
+expect("without -i no standard input is sent; with -i it is", calls["session"]["stdin_fd"] is None
+       and exec_run(interactive=True)[2]["session"]["stdin_fd"] == 0)
+os.environ["TERM"] = "xterm-test"
+req = exec_run(tty=True)[2]["request"]
+expect("with -t the client's TERM goes along, unless -e sets one", "TERM=xterm-test" in req["env"] and req["tty"] is True
+       and exec_run(tty=True, env=["TERM=vt100"])[2]["request"]["env"] == ["TERM=vt100"] and "env" in exec_run()[2]["request"] and exec_run()[2]["request"]["env"] == [])
+code, err, calls = exec_run(session=lambda *a, **k: (_ for _ in ()).throw(ctr.ctrexec.ExecError("token refused")))
+expect("a failure of the exec itself is status 125 with the reason on stderr", code == 125 and "token refused" in err)
+code, err, calls = exec_run(connect=lambda cid: (_ for _ in ()).throw(ctr.ctrexec.ExecError("no vsock device")))
+expect("a container that cannot be reached is status 125 too", code == 125 and "no vsock device" in err)
+code, err, calls = exec_run(where="n2", argv=("pve-ctr", "exec", "9", "--", "ls", "a b"))
+expect("a container on another node is run there over ssh, with the same arguments and no terminal unless asked",
+       code == 5 and calls["ssh"][:4] == ["ssh", "-o", "BatchMode=yes", "-T"] and calls["ssh"][4] == "n2" and calls["ssh"][5] == "pve-ctr exec 9 -- ls 'a b'")
+expect("-t over ssh asks for a terminal", exec_run(where="n2", tty=True)[2]["ssh"][3] == "-t")

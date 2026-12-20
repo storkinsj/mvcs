@@ -11,6 +11,8 @@
     pve-ctr move <vmid> <node> [--dry-run]                stop it, move it offline, start it there (safe whatever the CPUs; the guest then has the target's CPU features)
     pve-ctr update <vmid> [--image REF] [--force]         pull the image again and swap the root disk (the VM restarts)
     pve-ctr update <vmid> --ip ADDR/BITS,GATEWAY[,DNS]    a fixed address inside the container instead of DHCP (restarts it once)
+    pve-ctr exec <vmid> [-it] -- COMMAND [ARGS]           run a command inside a running container, from any node (EXEC=yes, the default)
+    pve-ctr update <vmid> --exec yes|no                   turn exec on or off for one container (restarts it once)
     pve-ctr rollback <vmid>                               swap back to the root disk the last update replaced
     pve-ctr create ... [--restart on-failure|always]      start over when the container stops by itself (update <vmid> --restart changes it)
     pve-ctr ls [--node NODE] [--json]                     every container: node, status, image, address, exposed ports
@@ -68,9 +70,10 @@ DEFAULT_VNET = "ctrnet"  # the VNet containers attach to
 
 
 sys.path.insert(0, os.environ.get("PVE_CTR_LIB", "/usr/lib/pve-microvm"))
+import ctrexec  # noqa: E402  (the exec protocol: frames over vsock)
 import ctrconf  # noqa: E402  (settings: flag > environment > /etc/pve-ctr.conf > default; `pve-ctr config` shows them)
 
-SETTING_KEYS = ("CEPHFS", "SUBVOLUME_GROUP", "STORAGE_VNET", "DEFAULT_VNET", "FW_GROUP", "STORAGE_GROUP", "DEFAULT_QUOTA_GIB",
+SETTING_KEYS = ("EXEC", "CEPHFS", "SUBVOLUME_GROUP", "STORAGE_VNET", "DEFAULT_VNET", "FW_GROUP", "STORAGE_GROUP", "DEFAULT_QUOTA_GIB",
                 "VLAN_GUARD_ALLOW", "STORAGE_ADDRESS", "STORAGE_NET", "NODE_EXCLUDE", "START_NODE", "CLIENT_IPSET", "CPU_TYPE")
 
 
@@ -138,6 +141,8 @@ def container_config(image, opts):
     }
     if getattr(opts, "restart_delay", None):
         config["restart_delay"] = opts.restart_delay
+    if EXEC == "yes":
+        config["exec_token"] = secrets.token_hex(16)  # what pve-ctr exec proves to the guest; see docs/exec-design.md
     storage = storage_config(opts)
     if storage:
         config["storage"] = storage
@@ -461,10 +466,17 @@ def kernel_cmdline(opts):
     return f"console=ttyS0 {ip} panic=-1 quiet"
 
 
-def vm_args(config, cmdline):
+def vsock_device(vmid):
+    return f"-device vhost-vsock-device,guest-cid={vmid}"  # the guest's address on the host is its VMID
+
+
+def vm_args(config, cmdline, vmid=None):
     blob = base64.b64encode(json.dumps(config, separators=(",", ":")).encode()).decode()
-    return (f"-kernel {KERNEL} -initrd {INITRD} -append '{cmdline}' "
+    args = (f"-kernel {KERNEL} -initrd {INITRD} -append '{cmdline}' "
             f"-fw_cfg name=opt/ctr/config,string={blob}")
+    if vmid and config.get("exec_token"):
+        args += " " + vsock_device(vmid)
+    return args
 
 
 def pull(reference, vmid):
@@ -910,7 +922,7 @@ def create(opts):
                    "--net0", f"virtio,bridge={opts.vnet},firewall=1",
                    "--description", f"pve-ctr image: {reference}\npve-ctr digest: {built['digest']}",
                    "--virtio0", f"{opts.storage}:0,import-from={work}/root.img,ro=1",
-                   "--args", vm_args(built["config"], cmdline)]
+                   "--args", vm_args(built["config"], cmdline, opts.vmid)]
             if built["data"]:
                 cmd += ["--virtio1", f"{opts.storage}:0,import-from={work}/data.img"]
             if storage:
@@ -1117,6 +1129,44 @@ def restart_only(opts, st):
         print("the VM was stopped and stays stopped")
 
 
+def with_exec(args, vmid, token):
+    """The args string with exec on (token given) or off (None): the token in the container configuration and the vsock device."""
+    def change(cfg):
+        if token:
+            cfg["exec_token"] = token
+        else:
+            cfg.pop("exec_token", None)
+    args = with_config(args, change)
+    device = vsock_device(vmid)
+    args = args.replace(" " + device, "")
+    return args + " " + device if token else args
+
+
+def exec_only(opts, st):
+    """pve-ctr update VMID --exec yes|no: let `pve-ctr exec` enter this container, or stop it. A microvm cannot hot-plug the vsock
+    device, so the VM restarts once. The earlier args kept for rollback get the same change."""
+    want = ctrconf.yes_or_no(opts.set_EXEC) == "yes"
+    config, notes = st["config"], st["notes"]
+    token = (config.get("exec_token") or secrets.token_hex(16)) if want else None
+    new_args = with_exec(st["args"], opts.vmid, token)
+    if new_args == st["args"]:
+        print(f"VM {opts.vmid} already has exec {'on' if want else 'off'}; nothing to do")
+        return
+    previous = None
+    if notes.get("pve-ctr previous args"):
+        previous = dict(digest=notes.get("pve-ctr previous digest", "unknown"), volume=notes.get("pve-ctr previous volume", ""),
+                        args=with_exec(base64.b64decode(notes["pve-ctr previous args"]).decode(), opts.vmid, token))
+    warn_if_off_start_node(opts.vmid, socket.gethostname())
+    was_running = stop_vm(opts.vmid, config.get("stop_timeout", 30) + 30)
+    run("qm", "set", str(opts.vmid), "--args", new_args, "--description",
+        notes_text(notes.get("pve-ctr image", ""), notes.get("pve-ctr digest", "unknown"), previous), stdout=subprocess.DEVNULL)
+    print(f"VM {opts.vmid}: exec {'on' if want else 'off'}")
+    if was_running:
+        start_vm(opts.vmid)
+    else:
+        print("the VM was stopped and stays stopped")
+
+
 def expose_only(opts, st):
     """pve-ctr update VMID --expose PORT|none [--from ...]: replace the ports the container accepts. Firewall file only;
     the VM is not touched."""
@@ -1158,6 +1208,10 @@ def update_cmd(opts):
         die("--restart-delay goes with --restart")
     if getattr(opts, "restart", None):
         return restart_only(opts, st)
+    if getattr(opts, "set_EXEC", None):
+        if opts.image or opts.env or opts.cmd or opts.force or opts.ip:
+            die("--exec changes only that; give it without other changes")
+        return exec_only(opts, st)
     if opts.ip and not (opts.image or opts.env or opts.cmd or opts.force):
         return network_only(opts, st)
     missing = [t for t in NEEDS if not shutil.which(t)]
@@ -1183,13 +1237,15 @@ def update_cmd(opts):
             new_config = built["config"]
             if "storage" in config:
                 new_config["storage"] = config["storage"]  # same card, same folder
-            for key in ("restart", "restart_delay"):  # what to do when it stops by itself is not the image's to change
+            for key in ("restart", "restart_delay", "exec_token"):  # not the image's to change
                 if key in config:
                     new_config[key] = config[key]
+            if "exec_token" not in config:
+                new_config.pop("exec_token", None)  # a container made without exec does not get it from an image update
             cmdline = re.search(r"-append '([^']*)'", st["args"])[1]
             if opts.ip:
                 cmdline = kernel_cmdline(argparse.Namespace(ip=opts.ip, name=again.name, nfs="storage" in config))
-            new_args = vm_args(new_config, cmdline)
+            new_args = vm_args(new_config, cmdline, opts.vmid)
             warn_if_off_start_node(opts.vmid, socket.gethostname())
             was_running = stop_vm(opts.vmid, config.get("stop_timeout", 30) + 30)
             kept = notes.get("pve-ctr previous volume")
@@ -1211,6 +1267,45 @@ def update_cmd(opts):
         start_vm(opts.vmid)
     else:
         print(f"the VM was stopped and stays stopped")
+
+
+def exec_cmd(opts):
+    """pve-ctr exec VMID [-i] [-t] [-u USER] [-w DIR] [-e NAME=VALUE] -- COMMAND...: run a command in a running container over vsock
+    (docs/exec-design.md). From another node it runs itself on the node that hosts the VM."""
+    command = list(opts.cmd)
+    if not command:
+        die("no command; give it after --, for example: pve-ctr exec 100 -it -- sh")
+    vms = cluster_vms()
+    if opts.vmid not in vms:
+        die(f"no VM {opts.vmid} in this cluster")
+    node, text = vms[opts.vmid]
+    if config_of(text) is None:
+        die(f"VM {opts.vmid} was not made by pve-ctr")
+    if opts.tty and not sys.stdin.isatty():
+        die("-t needs a terminal on standard input")
+    here = socket.gethostname()
+    if node != here:
+        ssh = ["ssh", "-o", "BatchMode=yes", "-t" if opts.tty else "-T", node, shlex.join(["pve-ctr"] + sys.argv[1:])]
+        sys.exit(subprocess.run(ssh).returncode)
+    st = ctr_state(opts.vmid)
+    token = st["config"].get("exec_token")
+    if not token:
+        die(f"VM {opts.vmid} was made without exec; turn it on with: pve-ctr update {opts.vmid} --exec yes (the container restarts once)")
+    if "status: running" not in output("qm", "status", str(opts.vmid)):
+        die(f"VM {opts.vmid} is not running")
+    env = list(opts.env)
+    if opts.tty and os.environ.get("TERM") and not any(e.startswith("TERM=") for e in env):
+        env.append("TERM=" + os.environ["TERM"])  # a terminal program needs to know what it is talking to
+    request = dict(token=token, argv=command, env=env, cwd=opts.workdir or "", user=opts.user or "", tty=bool(opts.tty))
+    try:
+        sock = ctrexec.connect(opts.vmid)
+        with sock:
+            status = ctrexec.session(sock, request, stdin_fd=0 if (opts.interactive or opts.tty) else None,
+                                     size_fd=1 if opts.tty and sys.stdout.isatty() else None, raw=bool(opts.tty))
+    except ctrexec.ExecError as e:
+        print(f"pve-ctr: {e}", file=sys.stderr)
+        sys.exit(ctrexec.ERROR_STATUS)
+    sys.exit(status)
 
 
 def move_cmd(opts):
@@ -1697,6 +1792,7 @@ def main():
     settings = argparse.ArgumentParser(add_help=False)
     for key, flag, what in (("CEPHFS", "--cephfs", "CephFS file system"), ("SUBVOLUME_GROUP", "--subvolume-group", "its subvolume group"),
                             ("STORAGE_VNET", "--storage-vnet", "VNet of the storage card"),
+                            ("EXEC", "--exec", "yes or no: new containers can be entered with pve-ctr exec (on update: turn it on or off for one container)"),
                             ("FW_GROUP", "--fw-group", "security group every container gets"),
                             ("STORAGE_GROUP", "--storage-group", "security group of the storage card"),
                             ("STORAGE_ADDRESS", "--storage-address", "the NFS server's address, ADDR/BITS"),
@@ -1739,6 +1835,14 @@ def main():
     lg.add_argument("--until", metavar="TIME", help="up to this time")
     lg.add_argument("--node", help="only this node's journal (default: every node, merged by time, so a container that moved keeps one history)")
     lg.add_argument("--plain", action="store_true", help="only the container's text, without time stamps")
+    ex = sub.add_parser("exec", parents=[settings], help="run a command inside a running container (from any node)")
+    ex.add_argument("vmid", type=int)
+    ex.add_argument("-i", "--interactive", action="store_true", help="send this terminal's input to the command")
+    ex.add_argument("-t", "--tty", action="store_true", help="give the command a terminal (with -i: a shell you can type in)")
+    ex.add_argument("-u", "--user", metavar="USER[:GROUP]", help="run as this user (default: the container's user)")
+    ex.add_argument("-w", "--workdir", metavar="DIR", help="start in this directory (default: the container's)")
+    ex.add_argument("-e", "--env", action="append", default=[], metavar="NAME=value", help="set a variable for this command (repeatable)")
+    ex.epilog = "the command goes after --, for example: pve-ctr exec 100 -it -- sh"
     mv = sub.add_parser("move", parents=[settings], help="stop a container, move it to another node offline, start it there (the guest then has the target's CPU features)")
     mv.add_argument("vmid", type=int)
     mv.add_argument("node")
@@ -1789,7 +1893,7 @@ def main():
     if hasattr(opts, "data_size"):  # a data disk only when asked for; otherwise create uses the cluster's NFS folder
         opts.data_disk = opts.data_size is not None
         opts.data_size = opts.data_size or 8
-    flags = {k: getattr(opts, f"set_{k}", None) for k in ("CEPHFS", "SUBVOLUME_GROUP", "STORAGE_VNET", "FW_GROUP", "STORAGE_GROUP",
+    flags = {k: getattr(opts, f"set_{k}", None) for k in ("EXEC", "CEPHFS", "SUBVOLUME_GROUP", "STORAGE_VNET", "FW_GROUP", "STORAGE_GROUP",
                                                           "STORAGE_ADDRESS", "STORAGE_NET", "NODE_EXCLUDE", "START_NODE", "CLIENT_IPSET")}
     flags["DEFAULT_VNET"] = getattr(opts, "vnet", None)
     flags["DEFAULT_QUOTA_GIB"] = getattr(opts, "quota", None)
@@ -1823,6 +1927,8 @@ def main():
         destroy_cmd(opts)
     if opts.action == "logs":
         logs_cmd(opts)
+    if opts.action == "exec":
+        exec_cmd(opts)
     if opts.action == "ls":
         ls_cmd(opts)
     if opts.action == "rollback":

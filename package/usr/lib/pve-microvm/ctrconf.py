@@ -39,8 +39,20 @@ class PagedParser(argparse.ArgumentParser):
         super().print_help(file)
 
 
+def yes_or_no(raw):
+    value = str(raw).strip().lower()
+    if value in ("yes", "true", "on", "1"):
+        return "yes"
+    if value in ("no", "false", "off", "0"):
+        return "no"
+    raise ValueError(raw)
+
+
+yes_or_no.__name__ = "'yes' or 'no' value"
+
 # key, default, type, pve-ctr flag (None: not a pve-ctr setting), what it is
 SETTINGS = [
+    ("EXEC", "yes", yes_or_no, "--exec", "yes: new containers can be entered with `pve-ctr exec` (a vsock device and a token); no: they cannot"),
     ("CEPHFS", "ctrfs", str, "--cephfs", "CephFS file system behind the NFS server"),
     ("SUBVOLUME_GROUP", "ctr", str, "--subvolume-group", "its subvolume group; the NFS export is /volumes/<this>"),
     ("STORAGE_VNET", "ctrstor", str, "--storage-vnet", "node-local SDN VNet of a container's storage card"),

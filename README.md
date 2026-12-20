@@ -16,6 +16,7 @@ This project is for workloads that need their own kernel (untrusted images, kern
     pve-ctr logs 200 -f              what it wrote to its console, from every node, merged by time
     pve-ctr update 200               pull the image again and swap the root disk; the data stays (rollback: pve-ctr rollback 200)
     pve-ctr move 200 NODE            stop, move offline, start on another node
+    pve-ctr exec 200 -it -- sh       a shell (or any command) inside the running container, from any node; no sshd, no network port
     pve-ctr destroy 200              remove the VM and its folder
     pve-ctr-backup run               back up every container's folder to a Proxmox Backup Server (nightly with the timer)
 
@@ -79,7 +80,7 @@ backup server) in `/etc/pve-ctr.conf`: the file lists every setting, commented o
 | `ctr-init/` | the guest init (Go) and its tests |
 | `kernel/` | the guest kernel's build and config fragment |
 | `patches/`, `tools/` | the `qemu-server` patches and the scripts that make them |
-| `test/` | checks for every script (`python3 -I test/pve-ctr-checks.py`, and the setup, logd and backup ones); `go test` in `ctr-init/` |
+| `test/` | checks for every script (`python3 -I test/pve-ctr-checks.py`, and the setup, logd, backup, networks and exec ones); `go test` in `ctr-init/` |
 | `docs/micro-vm-container-design.md` | the design and the decisions behind it |
 | `docs/storage-pilot.md` | the build log: what was tried, measured and decided, newest last |
 

@@ -1,6 +1,7 @@
 # Design: `pve-ctr exec`
 
-Status: design for review. Nothing in this note is implemented yet.
+Status: implemented in 0.26.0 (guest side in `ctr-init/exec.go`, node side in `package/usr/lib/pve-microvm/ctrexec.py` and `pve-ctr exec`).
+What differs from the first draft, and what was measured, is in "As built" at the end.
 
 ## Goal
 
@@ -62,7 +63,7 @@ One vsock connection per exec session. The first message is a JSON line:
 
     {"token": "...", "argv": ["sh"], "env": ["A=1"], "cwd": "/", "user": "root", "tty": true, "rows": 40, "cols": 120}
 
-After that both sides exchange frames: 1 byte type, 4 bytes length, data.
+After that both sides exchange frames: 1 byte type, 4 bytes length, data. The hello is itself frame type 0.
 
 | Type | Direction | Meaning |
 |---|---|---|
@@ -93,7 +94,7 @@ and cgroup, applies its capabilities and seccomp, and uses its user and environm
 - Runs on the node that hosts the VM. From another node, `pve-ctr exec` finds the host node and re-runs itself there over `ssh`
   with a terminal when `-t` is given (the same node-to-node ssh `pve-ctr move` already uses).
 - `-t` puts the local terminal in raw mode and restores it on exit; sends the size at the start and on SIGWINCH.
-- Exit status of `pve-ctr exec` is the command's. 255 or higher is reserved for errors of `pve-ctr` itself, with a message that
+- Exit status of `pve-ctr exec` is the command's. 125 is for failures of exec itself, as `docker exec` does, with a message that
   says which side failed (no such container, not running, exec not enabled, token refused, guest did not answer).
 - No detached mode and no attaching to the container's main process in the first version.
 
@@ -101,13 +102,12 @@ and cgroup, applies its capabilities and seccomp, and uses its user and environm
 
 Per the project rule that every setting is both a flag and a setting:
 
-- `EXEC` in `/etc/pve-ctr.conf` (`yes` or `no`, default `yes`) and `--exec` / `--no-exec` on `pve-ctr create`: whether new
-  containers get the device and a token.
-- `pve-ctr update VMID --exec` adds the device and token to an existing container, and `--no-exec` removes them. QEMU on a microvm
+- `EXEC` in `/etc/pve-ctr.conf` (`yes` or `no`, default `yes`) and `--exec yes|no` on `pve-ctr create`: whether new containers get
+  the device and a token.
+- `pve-ctr update VMID --exec yes` adds the device and token to an existing container, and `--exec no` removes them. QEMU on a microvm
   does not hot-plug, so either one restarts the container once, like `--restart` does, and warns when the container will start away
   from `START_NODE`.
 - `pve-ctr exec` on a container without the device says so and names the command that adds it.
-- `pve-ctr check` reports a container whose device and token disagree.
 
 ## Tests
 
@@ -124,3 +124,30 @@ Per the project rule that every setting is both a flag and a setting:
 - `EXEC` defaults to `yes`. A site that does not want it sets `EXEC=no` or passes `--no-exec`. Containers that existed before get
   it with `pve-ctr update VMID --exec` and one restart; nothing changes for them until then.
 - The first version has no detached mode and no attach to the container's main process.
+
+## As built
+
+- The flag is `--exec yes|no`, because every setting flag in `pve-ctr` takes a value. An image update keeps the token and device of
+  a container that has them and does not give exec to one that had none. The token is 32 hex characters.
+- The guest makes its own `/tmp` (its root is a bare tmpfs); each session keeps its pid file and console socket there.
+- `pve-ctr exec` sends the client's `TERM` with `-t`, unless `-e TERM=...` is given.
+- Not done: `pve-ctr check` does not yet compare device and token.
+
+Measured on a node (a spare container, QEMU 11.0.3, `crun exec` 1.31):
+
+| Case | Result |
+|---|---|
+| command output, exit status 42, stderr kept apart | as expected |
+| stdin from a pipe with `-i` | arrives, then end of file |
+| `-u 1000 -w /tmp -e FOO=bar` | applied |
+| a command that does not exist | status 255 and crun's message (crun's own status) |
+| 1 MB of output | all of it, in order |
+| `-t` with a window of 31 by 97, then `stty size` | `31 97`; the command sees a terminal |
+| interactive shell over a pty, `exit 3` | the client returns 3 |
+| SIGTERM sent to the client | the command is signalled; the client returns 143 |
+| the client killed hard | the command is hung up; nothing is left running |
+| command started from a node that does not host the VM | re-run on the hosting node |
+| live migration while a session is open | the migration succeeds; the open session ends at the move with "the connection to the container was lost" (status 125) and the command is hung up; a new session on the new node works at once |
+
+An open session cannot survive a live move: vsock connections are reset when the guest changes host. That is a property of the
+transport and is the documented behaviour, not something exec works around.

@@ -46,6 +46,7 @@ type config struct {
 	StopTimeout  int      `json:"stop_timeout"`
 	Restart      string   `json:"restart"`       // "no" (default), "on-failure" or "always": what to do when the container exits by itself
 	RestartDelay int      `json:"restart_delay"` // seconds to wait before restarting (default 5)
+	ExecToken    string   `json:"exec_token"`    // if set, pve-ctr exec may run commands in the container over vsock
 }
 
 // restartPolicy says whether the VM starts over (a guest reboot) instead of powering off. A stop that was asked for (the power
@@ -351,6 +352,9 @@ func run(c config) error {
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+	execRunning.Store(true)
+	defer execRunning.Store(false)
+	startExec(c.ExecToken)
 	power := powerButton
 	signal := func(s syscall.Signal) {
 		kill := exec.Command(crun, "--cgroup-manager=cgroupfs", "kill", container, strconv.Itoa(int(s)))
@@ -370,6 +374,7 @@ func run(c config) error {
 			logf("container exited: status 0")
 			return nil
 		case <-power:
+			execRunning.Store(false) // no new sessions while the container is being stopped
 			restart.stopped = true
 			sig, timeout := stopSignal(c.StopSignal), c.StopTimeout
 			if timeout <= 0 {
