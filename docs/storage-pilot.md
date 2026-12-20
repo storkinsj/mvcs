@@ -40,7 +40,7 @@ node.
   (a Simple zone with no uplink). Storage traffic between nodes is Ceph's, on its own network.
 - File data goes from each Ganesha straight to the OSDs; metadata goes through the active MDS.
 - The Ganesha instances do not share state. One writer per folder (`pve-ctr` refuses a second). Restart of a
-  container on another node after a failure is untested; assume no live migration until tested.
+  container on another node after a failure is untested; a live move was tested 2026-12-20 (see "Moving a container").
 - `pve-ctr` does not resolve firewall aliases, so with `nfs-server` in the `ctr-nfs` rule it cannot check that
   the rule names the server given.
 
@@ -397,7 +397,7 @@ then the one with fewer containers. What was chosen and why is printed; `--dry-r
 all the other checks, and changes nothing. The VM is built and made on the node you run it on and, if another node was chosen, moved there
 with `qm migrate` while still stopped (disks are on Ceph, so only the configuration moves), then started there.
 HA stays the Proxmox feature it is: add a container by hand with `ha-manager add vm:ID --state started`, and for containers also set
-`--failback 0 --auto-rebalance 0` (this PVE can live-migrate HA resources for failback and rebalancing, which microVMs do not support).
+`--failback 0 --auto-rebalance 0` (this PVE can live-migrate HA resources for failback and rebalancing, which loses a `host`-CPU microVM when the target CPU is weaker).
 What happens to HA containers when their node is shut down or rebooted (`shutdown_policy`) has not been tested.
 
 `pve-ctr update VMID --ip ADDR/BITS,GATEWAY[,DNS]` (0.16.1) gives a container a fixed address inside itself instead of DHCP, because the
@@ -513,10 +513,9 @@ the node with the most free memory is chosen.
 To check that a node's features are contained in another's, compare the flags lines of `/proc/cpuinfo` (`avx2`, `avx512f` and so on): the
 weaker node's flags should all be among the stronger one's, apart from kernel-only entries such as `pti` that are not CPU features.
 
-If the CPUs of the nodes are not nested like that, or you want to start containers anywhere, set `CPU_TYPE` to a named baseline that
-the weakest node supports: `x86-64-v2-AES` is nearly universal, `x86-64-v3` needs AVX2 (Haswell or newer, Zen or newer), `x86-64-v4` needs
-AVX-512. It costs some speed and makes every node equal. Existing containers keep the CPU they were made with; changing it needs
-`qm set VMID --cpu TYPE` and a restart.
+`--cpu TYPE` and `CPU_TYPE` can name another CPU model for a container that needs one; the system never chooses one for you, and the
+design does not depend on it. Existing containers keep the CPU they were made with; changing it needs `qm set VMID --cpu TYPE` and a
+restart.
 
 ### Moving a container
 
@@ -532,6 +531,16 @@ halfway, the guest is lost and its file locks stay on the old node's NFS server 
 then cannot start anywhere until they expire, and a database or an S3 server that locks its files exits at once ("resource temporarily
 unavailable"). Restarting `nfs-ganesha` on the old node, when no other container uses it, clears them. When the CPUs are not known to be
 compatible, use `pve-ctr move`.
+
+Tested 2026-12-20 (QEMU 11.0.3, spare containers of 2048 MB, `qm migrate --online`): a `host` CPU container started on the start node
+(the weakest) moved to a stronger node and back in 7 to 8 s and kept running. The initrd file being a different size on the two nodes
+(same path) made no difference. A container with an NFS volume moved as well, but its I/O stopped for 63 s while the NFS client
+recovered on the new node's NFS server, and then continued with every write present.
+
+A live move that fails is a guest that was not started on the start node. The target's QEMU logs `Failed to set special registers:
+Invalid argument` and the guest is lost. This happened in testing to a container that `pve-ctr update` had restarted on a stronger node.
+Anything that starts a guest elsewhere breaks the rule for that guest: `--node`, a restart by `pve-ctr update` on a stronger node, an
+offline `pve-ctr move` to one, an HA restart. `pve-ctr` does not yet put such a guest back on the start node.
 
 Help works like a man page: `--help` of `pve-ctr`, `pve-ctr-setup` and `pve-ctr-networks`, and of every subcommand, opens in a pager (`PAGER`, else
 `less -R`) when it is longer than the terminal. Arrows and Page Up/Down scroll, `/word` searches, `q` returns to the shell and leaves the screen as it was,

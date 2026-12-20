@@ -54,9 +54,14 @@ backup server) in `/etc/pve-ctr.conf`: the file lists every setting, commented o
 
 ## Limits you should know about
 
-- **No live migration.** A running microVM cannot be live-migrated (`cpu: host` guests do not resume on a different CPU), so
-  `pve-ctr move` stops, migrates offline and starts. Start containers on the node with the oldest CPU (`START_NODE`) so they can run
-  on any node.
+- **Name your weakest node as `START_NODE`, and let every container start there.** A `cpu: host` guest keeps using the CPU features
+  of the node it started on, and can be live-migrated (the UI's Migrate with "online") only to nodes that have all of them. Starting
+  every container on the node with the least capable CPU makes every other node a valid target. `pve-ctr create` does that when
+  `START_NODE` is set. A guest that was started on a stronger node (by `--node`, or by a restart there) cannot be moved live to a
+  weaker one: the target's QEMU fails to resume it and the guest is lost. A container with an NFS volume stops doing I/O for about a
+  minute after a live move while its NFS client recovers (63 s measured), then carries on without losing writes.
+  `pve-ctr move` stops the container, moves it offline and starts it on the target, which is safe whatever the CPUs, but the guest
+  then has the target's CPU features.
 - **A QEMU bug with 2048 MB guests.** QEMU's microvm machine can load the initramfs over the ACPI tables (QEMU issue 3454). The build
   pads `ctr-init.gz` to a whole number of pages to avoid it; if you replace that file, keep its size a multiple of 4096
   (`docs/storage-pilot.md`, "The initramfs is padded").

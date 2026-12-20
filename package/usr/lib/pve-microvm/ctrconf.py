@@ -48,7 +48,7 @@ SETTINGS = [
     ("FW_GROUP", "ctr-default", str, "--fw-group", "security group every container gets"),
     ("STORAGE_GROUP", "ctr-nfs", str, "--storage-group", "security group of the storage card"),
     ("DEFAULT_QUOTA_GIB", 32, int, "--quota", "folder size limit in GiB when none is given"),
-    ("CPU_TYPE", "host", str, "--cpu", "CPU model of new containers: `host` (the node's own CPU; start containers on the node with the oldest CPU, see START_NODE) or a named baseline such as x86-64-v2-AES"),
+    ("CPU_TYPE", "host", str, "--cpu", "CPU model of new containers: `host` (the node's own CPU; the design is to start every container on the node with the oldest CPU, START_NODE, so it can be moved live to any node); a named model only for exceptions"),
     ("VLAN_GUARD_ALLOW", "", str, "--allow", "VM ids (comma separated) that may carry several VLANs on a NIC; vlan-guard only"),
     # no pve-ctr flag: pve-ctr-setup and pve-ctr-networks take --set KEY=value
     ("GUEST_DEFAULT_TAG", 1, int, None, "VLAN a guest NIC on a VLAN-aware bridge is proposed for (1 = the untagged/native network); pve-ctr-networks"),

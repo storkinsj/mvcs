@@ -8,7 +8,7 @@
     pve-ctr create ... [--expose PORT [--from IPSET|NETWORK]]  open a port, to the networks in the CLIENT_IPSET IP set unless --from says
     pve-ctr update <vmid> --expose PORT|none [--from ...]  change the ports a container accepts (firewall only; no restart)
     pve-ctr create ... [--node NAME] [--dry-run]          start on START_NODE (the least capable CPU), else the most free memory; --node overrides
-    pve-ctr move <vmid> <node> [--dry-run]                stop it, move it offline, start it there (a container is never live-migrated)
+    pve-ctr move <vmid> <node> [--dry-run]                stop it, move it offline, start it there (safe whatever the CPUs; the guest then has the target's CPU features)
     pve-ctr update <vmid> [--image REF] [--force]         pull the image again and swap the root disk (the VM restarts)
     pve-ctr update <vmid> --ip ADDR/BITS,GATEWAY[,DNS]    a fixed address inside the container instead of DHCP (restarts it once)
     pve-ctr rollback <vmid>                               swap back to the root disk the last update replaced
@@ -556,7 +556,7 @@ IPSET_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,30}$")
 def cpu_type(opts):
     """The CPU model of a new container: --cpu, else CPU_TYPE (default host). `host` hands the guest the CPU of the node it starts on,
     so a live move to a CPU that lacks one of its features fails when the target resumes it: start on the least capable node
-    (START_NODE) or give a named baseline."""
+    (START_NODE)."""
     cpu = getattr(opts, "cpu", None) or CPU_TYPE
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", cpu):
         die(f"--cpu is a CPU model name such as x86-64-v2-AES, x86-64-v3 or host, not '{cpu}'")
@@ -1187,9 +1187,10 @@ def update_cmd(opts):
 
 
 def move_cmd(opts):
-    """pve-ctr move VMID NODE: stop the container cleanly, move it offline, start it there. A running microVM cannot be
-    live-migrated, and killing one leaves its file locks on this node's NFS server, so the UI's online migration fails and
-    the container then cannot start anywhere else until those locks expire."""
+    """pve-ctr move VMID NODE: stop the container cleanly, move it offline, start it there. This works whatever the CPUs are.
+    A live move (the UI's online migration) works only toward a CPU that has every feature the guest started with; when it
+    fails the guest is lost and its file locks stay on this node's NFS server, so the container then cannot start anywhere
+    else until they expire. That is why this command does not risk it."""
     here = socket.gethostname()
     nodes, vms = cluster_state()
     vm = next((v for v in vms if v.get("vmid") == opts.vmid), None)
@@ -1708,7 +1709,7 @@ def main():
     lg.add_argument("--until", metavar="TIME", help="up to this time")
     lg.add_argument("--node", help="only this node's journal (default: every node, merged by time, so a container that moved keeps one history)")
     lg.add_argument("--plain", action="store_true", help="only the container's text, without time stamps")
-    mv = sub.add_parser("move", parents=[settings], help="stop a container, move it to another node offline, start it there (never a live migration)")
+    mv = sub.add_parser("move", parents=[settings], help="stop a container, move it to another node offline, start it there (the guest then has the target's CPU features)")
     mv.add_argument("vmid", type=int)
     mv.add_argument("node")
     mv.add_argument("--dry-run", action="store_true", help="check the target and say what would happen; change nothing")
@@ -1723,7 +1724,7 @@ def main():
                    help="accept connections on this port (repeatable); the VM drops everything inbound otherwise")
     c.add_argument("--from", dest="sources", action="append", default=[], metavar="IPSET|NETWORK",
                    help=f"who may connect to --expose: a datacenter IP set or a network, repeatable (default: the IP set {CLIENT_IPSET})")
-    c.add_argument("--cpu", metavar="TYPE", help=f"CPU model (CPU_TYPE, now {CPU_TYPE}); host is the node's own CPU, a name like x86-64-v2-AES is a baseline")
+    c.add_argument("--cpu", metavar="TYPE", help=f"CPU model (CPU_TYPE, now {CPU_TYPE}); host (the default) is the CPU of the node the container starts on, which should be START_NODE, the weakest; another model name is for exceptions")
     c.add_argument("--node", metavar="NODE",
                    help="start the container on this node, whatever START_NODE and the automatic choice say (it must be usable; see --dry-run)")
     c.add_argument("--dry-run", action="store_true", help="say where and how the container would be made, and change nothing")

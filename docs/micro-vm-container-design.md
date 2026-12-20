@@ -68,7 +68,7 @@ are cluster-wide; an unpatched node cannot start a microvm).
 
 ## Known limits
 
-- No live migration (offline/cold only; fast with Ceph). Keep microVMs out of HA rules that try live migration.
+- Live migration works only toward a CPU that has every feature the guest started with, which is why every container starts on `START_NODE`, the node with the least capable CPU (see "CPU model" in `docs/storage-pilot.md`). `pve-ctr move` is offline and works anywhere. Keep microVMs out of HA rules that live-migrate them to a weaker CPU.
 - No PCI bus → no passthrough; drives/NICs must be `virtio-blk-device` / `virtio-net-device`.
 - vzdump/snapshots: not covered by credativ docs — test backup **and restore** before relying on it.
 - Long term: post the backend patch to pve-devel (forum users already asked for PCI-bridge skipping under
