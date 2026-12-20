@@ -247,3 +247,27 @@ func socketPair(t *testing.T) (*net.UnixConn, *net.UnixConn) {
 var _ = io.EOF
 
 func uintptrOf(p *[4]uint16) uintptr { return uintptr(unsafe.Pointer(p)) }
+
+func TestExecUser(t *testing.T) {
+	// numeric ids are passed on untouched, with no lookup
+	for _, spec := range []string{"", "0", "1000", "1000:1000"} {
+		if got, err := execUser(spec); err != nil || got != spec {
+			t.Errorf("execUser(%q) = %q, %v", spec, got, err)
+		}
+	}
+	root := t.TempDir()
+	os.MkdirAll(root+"/etc", 0o755)
+	os.WriteFile(root+"/etc/passwd", []byte("root:x:0:0:root:/root:/bin/sh\npostgres:x:70:71:PG:/var/lib/postgresql:/bin/sh\n"), 0o644)
+	os.WriteFile(root+"/etc/group", []byte("root:x:0:\npostgres:x:71:postgres\nstaff:x:50:\n"), 0o644)
+	uid, gid, _, home, err := lookupUserIn(root, "postgres")
+	if err != nil || uid != 70 || gid != 71 || home != "/var/lib/postgresql" {
+		t.Errorf("postgres: %d %d %q %v", uid, gid, home, err)
+	}
+	uid, gid, _, _, err = lookupUserIn(root, "postgres:staff")
+	if err != nil || uid != 70 || gid != 50 {
+		t.Errorf("postgres:staff: %d %d %v", uid, gid, err)
+	}
+	if _, _, _, _, err := lookupUserIn(root, "nobody-here"); err == nil {
+		t.Error("an unknown name must be an error")
+	}
+}

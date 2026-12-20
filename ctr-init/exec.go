@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -155,6 +156,10 @@ func serveExec(conn io.ReadWriteCloser, token string) {
 		fw.send(fError, []byte("too many exec sessions"))
 		return
 	}
+	if req.User, err = execUser(req.User); err != nil {
+		fw.send(fError, []byte(err.Error()))
+		return
+	}
 	logf("exec: %q as %q (tty %v)", req.Argv, req.User, req.TTY)
 	var status int
 	if req.TTY {
@@ -171,6 +176,24 @@ func serveExec(conn io.ReadWriteCloser, token string) {
 	var out [2]byte
 	binary.BigEndian.PutUint16(out[:], uint16(status))
 	fw.send(fExit, out[:])
+}
+
+// execUser turns a user name (or name:group) into the numeric uid:gid that crun exec wants, using the container's own passwd and
+// group files. A numeric id, or uid:gid, is passed as it is.
+func execUser(spec string) (string, error) {
+	if spec == "" {
+		return "", nil
+	}
+	numeric := func(s string) bool { _, err := strconv.Atoi(s); return err == nil }
+	user, group, hasGroup := strings.Cut(spec, ":")
+	if numeric(user) && (!hasGroup || numeric(group)) {
+		return spec, nil
+	}
+	uid, gid, _, _, err := lookupUserIn(newRoot, spec)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d:%d", uid, gid), nil
 }
 
 func exitStatus(err error) (int, error) {

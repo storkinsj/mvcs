@@ -1,0 +1,160 @@
+# Backups
+
+What `pve-ctr-backup` does, how to set it up, how to restore, and how to hook in a backup of your own for a program running inside a
+container (a database dump, say). Nothing here is specific to one program: the package ships no backup task for any of them. A
+worked PostgreSQL example, which was tested, is at the end.
+
+## What is, and is not, backed up
+
+| Part of a container | Backed up by |
+|---|---|
+| its data folder (what it keeps across restarts: the volumes you gave with `--volume`) | `pve-ctr-backup`, from a CephFS snapshot, to a Proxmox Backup Server |
+| the output of backup tasks you define (a logical dump, an export) | `pve-ctr-backup`, in the same backup |
+| its root disk | nothing: it is rebuilt from the image (`pve-ctr update`, `pve-ctr rollback`) |
+| its configuration (settings, environment, secrets) | a normal `vzdump` job for the VM; add the container VMs to one |
+| the Ceph cluster itself | not covered: the copy on the backup server protects against losing a folder, not the pools |
+
+A running container is copied consistently: a CephFS snapshot of its folder is atomic, instant and free, the backup is read from the
+snapshot, and the snapshot is removed afterwards. A database restored from such a copy recovers as it does after a power loss. A
+task (below) gives you a second, logical copy.
+
+## Set up
+
+1. On the Proxmox Backup Server, make an API token that may back up to a datastore (the backup right on the datastore is enough to
+   back up, prune its own groups and forget its own backups).
+2. Put the secret in a file only root can read, for example `/etc/pve-ctr-backup.secret` (mode 600).
+3. On every node, in `/etc/pve-ctr.conf` (or with `--set KEY=value`, or `PVE_CTR_KEY` in the environment):
+
+        BACKUP_REPOSITORY=user@realm!token@server:datastore
+        BACKUP_PASSWORD_FILE=/etc/pve-ctr-backup.secret
+        BACKUP_FINGERPRINT=aa:bb:...        # only when the server's certificate is not one your nodes trust
+        BACKUP_KEEP_DAILY=7                 # defaults
+        BACKUP_KEEP_WEEKLY=4
+
+   `pve-ctr config` shows every value and where it came from. The password never appears on a command line.
+4. `pve-ctr-backup check` says whether the server answers with these settings. It changes nothing.
+5. `pve-ctr-backup run --dry-run` says what would be backed up, including which tasks would run. Then `pve-ctr-backup run`.
+6. To run it nightly, enable the timer on **one** node: `systemctl enable --now pve-ctr-backup.timer` (02:00, up to 10 minutes of
+   random delay). The package does not enable it. A failure exits non-zero, shows in `systemctl --failed` and the journal, and pages
+   through the same notifier as the other `pve-ctr` alerts.
+
+Each folder is one backup group on the server, `host/pve-ctr-<folder>`, deduplicated, so a daily run of a folder that barely changed
+sends almost nothing. After a successful backup the group is pruned to the daily and weekly copies you set.
+
+## Look and restore
+
+    pve-ctr-backup list [FOLDER]                     the backups on the server
+    pve-ctr-backup restore FOLDER --to DIR [--snapshot TIME]
+    pve-ctr-backup restore FOLDER --to DIR --dump    the output of the backup tasks, and how to load it
+
+`--to` must be a new or empty directory. Restore as root so owners and modes are kept. To put a restored folder into a container, make a
+container of the same image and volume with a new folder (`pve-ctr create ... --folder NEW`), copy the tree into that folder
+(`rsync -a --numeric-ids`), and start it. A restore of a folder is not a restore of a dropped table: for that, use a task.
+
+## Backup tasks: your own commands, run inside a container
+
+A **task** is a command that runs inside a container (through `pve-ctr exec`) and whose output is stored in that container's backup,
+as a second archive `dump.pxar`, together with a `manifest.json`. It is a small file, so the same mechanism covers PostgreSQL, Redis,
+MariaDB or anything with a command that can write its data to standard output. The script contains no knowledge of any of them.
+
+Requirements: the container has exec on (`pve-ctr update VMID --exec yes`, one restart; new containers have it by default) and the
+program's own tool is in the image.
+
+### A task file
+
+    [task]
+    image    = postgres                          which containers: image repositories, comma separated, * and ? allowed
+    command  = pg_dumpall --clean --if-exists    run without a shell inside the container; its standard output is the backup
+    user     = postgres                          who runs it (a name from the container's own /etc/passwd, or a number); optional
+    output   = pg_dumpall.sql                    the file name in the backup; ".gz" is added with compress = yes (the default)
+    compress = yes
+    restore  = gunzip -c {file} | pve-ctr exec {vmid} -i -u postgres -- psql -U postgres
+    enabled  = yes                               "no" switches the task off
+
+- `image` is compared with the container's image without registry, tag and digest: `postgres` matches
+  `docker.io/library/postgres:19-alpine` and `registry.example.org/postgres@sha256:...`, but not `postgis/postgis`.
+- `restore` is a note for the person restoring, not something that runs. `{vmid}` and `{file}` are filled in.
+- The command gets no shell, so pipes and redirections do not work in it; the output is whatever it writes to standard output.
+
+### Where task files live
+
+- **On the node that runs the backup**, in `/etc/pve-ctr-backup.d/NAME.conf`, where `NAME` is the task's name. The package creates
+  neither the directory nor any file in it, and an upgrade or removal never touches them.
+- That directory belongs to one node; it is not in the cluster file system. Only the node with the timer reads it. **If you move the
+  timer to another node, copy the directory with it**, or the dumps stop without any error (`pve-ctr-backup tasks` shows what a node
+  would run).
+- Keep your own copy somewhere you already keep configuration: your configuration management, or a private repository. The copy is
+  what restores your backup setup after reinstalling the node.
+
+### Keeping your own task files out of the project's git
+
+If you work in a clone of this project, name your task files `*.local.conf` (or `*.local`), or keep them in a directory called
+`local/`, and git ignores them. The patterns are globs, so they catch any name that ends that way, not one fixed file name
+(`.gitignore` has them, and `test/repo-checks.py` checks that they work and that the examples are not hidden by them). The examples in
+`docs/examples/backup-tasks/` are the only task files the project tracks.
+
+**A task file must not hold a secret.** The command runs inside the container, so it sees the container's own environment and files:
+let the program read its password from there, as it does for the container itself. A password written into `command` would be in the
+file, in the process list and in the manifest of every backup.
+
+### Write and test one
+
+1. Find a command that writes your data to standard output. Try it by hand, as the user you will name:
+
+        pve-ctr exec 123 -u postgres -- pg_dumpall --clean --if-exists | gzip | wc -c
+
+   It must exit 0 and print something sensible.
+2. Write the file in `/etc/pve-ctr-backup.d/`.
+3. `pve-ctr-backup tasks` lists the tasks and, for each container, the ones it gets. A file with a mistake is reported there.
+4. `pve-ctr-backup run --only 123` backs up one container. Check `pve-ctr-backup list`, then restore into a scratch directory:
+   `pve-ctr-backup restore FOLDER --to /root/scratch --dump`. It prints each file's restore note. Try the note on a spare container
+   before you need it.
+
+### Which containers get which task
+
+- `BACKUP_TASKS`: `auto` (the default: every task whose `image` matches), `none`, or task names, comma separated.
+- `BACKUP_TASK_MAP`: `VMID=task,VMID=task` gives a container a task whatever its image, for a database in a custom image.
+- `BACKUP_DUMP_DIR` (default `/var/tmp/pve-ctr-backup`): where the output is written on the node before it is sent. It needs room for the
+  largest output and is emptied afterwards.
+- `BACKUP_TIMEOUT_MIN` (default 120) bounds each task and each folder.
+
+### When something is wrong
+
+- A container made without exec is skipped, with a note saying how to turn exec on. It is not a failure, so the nightly run does not
+  page for it. You will see the note in `pve-ctr-backup run`.
+- A task that fails, times out or writes nothing makes the run a failure and pages, but the folder is still backed up, and so are the
+  other tasks' files.
+- A task file with an error makes the run a failure too, so a backup does not quietly lack its dump.
+
+## Worked example: PostgreSQL (tested)
+
+This is `docs/examples/backup-tasks/postgres.conf`. It was tested on a real node against a real backup server with the official
+`postgres` image: a container with a table of 500 rows was backed up, the dump restored from the server, the table dropped, the dump
+loaded with the restore note's own command, and 500 rows counted.
+
+1. The container needs exec: `pve-ctr update VMID --exec yes` (a restart, so choose the moment), unless it was made after exec existed.
+2. On the node that runs the timer:
+
+        mkdir -p /etc/pve-ctr-backup.d
+        cp postgres.conf /etc/pve-ctr-backup.d/postgres.conf    # from docs/examples/backup-tasks/ in the project
+
+3. `pve-ctr-backup tasks` shows `postgres` and that your container gets it. `pve-ctr-backup run --only VMID` makes one backup.
+4. The backup of the folder then holds two archives: `folder.pxar` (the files) and `dump.pxar` (`pg_dumpall.sql.gz` and the manifest).
+5. To restore the dump: `pve-ctr-backup restore FOLDER --to /root/scratch --dump`, then run the command it prints. Loading into a server
+   that already has the roles prints two harmless errors (the `postgres` role cannot be dropped, and already exists).
+
+The official image trusts local connections of its own `postgres` user, which is why the task needs no password. If your image does
+not, make the program find its password the way the container does, in its environment or a file it reads.
+
+`pg_dumpall` dumps every database and the roles. For a single database use `command = pg_dump --clean --if-exists -Fc DBNAME`, a
+different `output` and a different `restore` note (`pg_restore`).
+
+## Other examples
+
+In the project, not installed: [docs/examples/backup-tasks/](examples/backup-tasks/).
+
+- `redis.conf`: `redis-cli --rdb -`. **Not tested.** It relies on that command writing the snapshot to standard output; check it with
+  step 1 of "Write and test one" before you rely on it.
+
+Copy the one you need to `/etc/pve-ctr-backup.d/` and adjust it. If you test another program, a pull request that adds an example
+(with the words "tested on ...") is welcome.

@@ -15,3 +15,10 @@ __pycache__/
 *.config.before
 .pgpass
 *.kdbx
+
+# Anything specific to your site: your own backup tasks (copies kept next to a clone), notes, saved settings. Name such a file
+# *.local.conf or *.local, or put it in a directory called local/, and it is never committed. These are globs, not one file name.
+*.local.conf
+*.local
+local/
+pve-ctr-backup.d/

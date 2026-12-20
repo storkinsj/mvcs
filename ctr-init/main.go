@@ -650,6 +650,11 @@ func writeNetworkFiles(hostname, pnp string) {
 
 // lookupUser resolves the image's User field (name or id, optionally ":group") in the container.
 func lookupUser(spec string) (uid, gid int, groups []int, home string, err error) {
+	return lookupUserIn("", spec)
+}
+
+// lookupUserIn is lookupUser for the passwd and group files under root ("" is the root we run in).
+func lookupUserIn(root, spec string) (uid, gid int, groups []int, home string, err error) {
 	home = "/"
 	user, group, hasGroup := strings.Cut(spec, ":")
 	if user == "" {
@@ -663,7 +668,7 @@ func lookupUser(spec string) (uid, gid int, groups []int, home string, err error
 		return
 	}
 	name, found := "", false
-	for _, f := range records("/etc/passwd") {
+	for _, f := range records(root + "/etc/passwd") {
 		if len(f) >= 7 && (f[0] == user || f[2] == user) {
 			name, found, home = f[0], true, f[5]
 			uid, _ = strconv.Atoi(f[2])
@@ -676,7 +681,7 @@ func lookupUser(spec string) (uid, gid int, groups []int, home string, err error
 			return 0, 0, nil, "", fmt.Errorf("unknown user %q", user)
 		}
 	}
-	etcGroup := records("/etc/group")
+	etcGroup := records(root + "/etc/group")
 	if hasGroup {
 		ok := false
 		for _, f := range etcGroup {

@@ -18,7 +18,8 @@ This project is for workloads that need their own kernel (untrusted images, kern
     pve-ctr move 200 NODE            stop, move offline, start on another node
     pve-ctr exec 200 -it -- sh       a shell (or any command) inside the running container, from any node; no sshd, no network port
     pve-ctr destroy 200              remove the VM and its folder
-    pve-ctr-backup run               back up every container's folder to a Proxmox Backup Server (nightly with the timer)
+    pve-ctr-backup run               back up every container's folder to a Proxmox Backup Server (nightly with the timer),
+                                     plus the output of backup tasks you define, run inside it (a database dump, say)
 
 Every command has a manual-page style `--help`; every setting is a command line flag, an environment variable
 (`PVE_CTR_<KEY>`) and a line in `/etc/pve-ctr.conf`; `pve-ctr config` shows each value and where it came from.
@@ -69,8 +70,17 @@ backup server) in `/etc/pve-ctr.conf`: the file lists every setting, commented o
   (`docs/storage-pilot.md`, "The initramfs is padded").
 - **No exec or shell into a container yet**, no health checks, no secrets store, no registry login. Logs are the console; config
   changes after create are limited (`update --restart`, `--ip`, `--expose`, `--image`).
-- **Backups cover the data folders.** The VM configuration is a normal `vzdump` job; a database dump is not made for you.
+- **Backups cover the data folders.** The VM configuration is a normal `vzdump` job. A logical dump of a database is not built in for any program: you add it as a small *backup task* file (a command run inside the container), and a tested PostgreSQL example is provided.
 - Tested on one four-node cluster. A fresh cluster is the real test of `pve-ctr-setup`.
+
+## Backups
+
+`pve-ctr-backup` backs up each container's data folder from a CephFS snapshot to a Proxmox Backup Server, nightly with a timer, and
+restores it. For anything inside a container that needs its own backup (a database dump, an export) there is a hook: a **backup task**
+is a small file in `/etc/pve-ctr-backup.d/` on the node that runs the backup, naming the images it applies to and a command to run
+inside the container. No program is built in or shipped; a tested PostgreSQL example and an untested Redis one are in
+`docs/examples/backup-tasks/`. The step-by-step guide, including where task files live, how to keep your own out of git and how to
+restore, is [docs/backups.md](docs/backups.md).
 
 ## Where things are
 
@@ -80,7 +90,7 @@ backup server) in `/etc/pve-ctr.conf`: the file lists every setting, commented o
 | `ctr-init/` | the guest init (Go) and its tests |
 | `kernel/` | the guest kernel's build and config fragment |
 | `patches/`, `tools/` | the `qemu-server` patches and the scripts that make them |
-| `test/` | checks for every script (`python3 -I test/pve-ctr-checks.py`, and the setup, logd, backup, networks and exec ones); `go test` in `ctr-init/` |
+| `test/` | checks for every script (every `test/*-checks.py`, run with `python3 -I`, and `go test` in `ctr-init/`) |
 | `docs/micro-vm-container-design.md` | the design and the decisions behind it |
 | `docs/storage-pilot.md` | the build log: what was tried, measured and decided, newest last |
 

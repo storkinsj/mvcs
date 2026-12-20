@@ -5,28 +5,51 @@
   pve-ctr-backup run [--only 122,s3] [--dry-run]
                                              back up every container folder (or only those named by VM id or folder name)
   pve-ctr-backup list [FOLDER]               the backups on the server
-  pve-ctr-backup restore FOLDER --to DIR [--snapshot TIME]
-                                             copy a backup into the new, empty directory DIR (the latest one by default)
+  pve-ctr-backup restore FOLDER --to DIR [--snapshot TIME] [--dump]
+                                             copy a backup into the new, empty directory DIR (the latest one by default);
+                                             --dump restores the database dump instead of the folder
 
 What it backs up: the folder of each container, the part a container keeps across restarts (a database's files, an object store's
 volumes). The root disk is not part of it: it is rebuilt from the image, and `vzdump` (a backup job) covers the VM's configuration.
 How it gets a consistent copy of a running container: it takes a CephFS snapshot of the folder (atomic, instant, free), reads the
 backup from the snapshot, and removes the snapshot afterwards. A database that is restored from such a copy recovers as it does after
-a power loss, which is what a database is built to survive; for a second, logical copy of a database take a dump as well.
+a power loss, which is what a database is built to survive.
+
+For a second copy a container can also get BACKUP TASKS: commands that run inside it (pve-ctr exec) and whose output is stored in the
+same backup as a second archive, dump.pxar, with a manifest.json that says how to load each file back. A task is a small file, not
+code in this script:
+
+  [task]
+  image    = postgres                      which containers: image repositories, comma separated, * and ? allowed
+  command  = pg_dumpall --clean --if-exists   run without a shell; its output is the backup
+  user     = postgres                      who runs it inside the container (a name from its /etc/passwd, or a number)
+  output   = pg_dumpall.sql                the file name in the backup (.gz is added with compress = yes, the default)
+  restore  = gunzip -c {file} | pve-ctr exec {vmid} -i -u postgres -- psql -U postgres   shown by `restore --dump`
+
+Nothing is built in or shipped: no task for any program comes with the package. Put the tasks you need in /etc/pve-ctr-backup.d/NAME.conf
+(`enabled = no` in a file switches that task off). Examples for PostgreSQL (tested) and Redis (not tested) are in
+docs/examples/backup-tasks/ in the project, and docs/backups.md says how to write and test one. BACKUP_TASKS (auto, none, or task
+names) says which tasks run, and BACKUP_TASK_MAP (VMID=task,...) gives a container a task whatever its image. `pve-ctr-backup tasks`
+shows the tasks and which containers each applies to. A container made without exec is skipped with a note (turn exec on with
+`pve-ctr update VMID --exec yes`); a task that fails still lets the folder be backed up, and counts as a failure.
 
 Each folder is one backup group on the server, host/pve-ctr-<folder>, deduplicated, so a daily run of a folder that barely changed
 sends almost nothing. After a successful backup the group is pruned to BACKUP_KEEP_DAILY daily and BACKUP_KEEP_WEEKLY weekly copies.
 
 Settings: BACKUP_REPOSITORY, BACKUP_PASSWORD_FILE, BACKUP_FINGERPRINT, BACKUP_NAMESPACE, BACKUP_KEEP_DAILY, BACKUP_KEEP_WEEKLY,
-BACKUP_TIMEOUT_MIN, and the CephFS ones (CEPHFS, SUBVOLUME_GROUP): --set KEY=value, environment PVE_CTR_KEY, /etc/pve-ctr.conf.
+BACKUP_TIMEOUT_MIN, BACKUP_TASKS, BACKUP_TASK_MAP, BACKUP_DUMP_DIR, and the CephFS ones (CEPHFS, SUBVOLUME_GROUP): --set KEY=value, environment PVE_CTR_KEY, /etc/pve-ctr.conf.
 The password never appears on a command line; it is passed to the backup client in its environment.
 Run it from one node only (the timer, pve-ctr-backup.timer, is not enabled by the package): the folders are in the cluster file
 system, so any node can do it.
 """
 import argparse
 import datetime
+import fnmatch
+import glob
+import gzip
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -39,6 +62,7 @@ MOUNT_ROOT = "/run/pve-ctr-backup"
 NOTIFY = "/usr/lib/pve-microvm/notify-pve"
 PREFIX = "pve-ctr-"
 SNAP_PREFIX = "pvectr-bk-"
+TASK_DIR = "/etc/pve-ctr-backup.d"  # the administrator's backup tasks; none are shipped
 
 
 def die(message):
@@ -51,9 +75,145 @@ def sh(cmd, env=None, timeout=None, check=True):
     return subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=timeout, check=check)
 
 
+def read_tasks(directory=None):
+    """({name: task}, [problems]) from the backup task files in the task directory (`enabled = no` skips a file).
+    A task is {name, image: [patterns], command: [argv], user, output, compress, restore}. Bad files are reported, not fatal."""
+    import configparser
+    tasks, problems = {}, []
+    for path in sorted(glob.glob(os.path.join(directory or TASK_DIR, "*.conf"))):
+        name = os.path.basename(path)[:-5]
+        cp = configparser.ConfigParser(interpolation=None)
+        try:
+            cp.read(path)
+            sec = cp["task"]
+            if sec.get("enabled", "yes").strip().lower() in ("no", "false", "off", "0"):
+                continue
+            task = dict(name=name, image=[x.strip() for x in sec["image"].split(",") if x.strip()],
+                        command=shlex.split(sec["command"]), user=sec.get("user", "").strip(), output=sec["output"].strip(),
+                        compress=sec.get("compress", "yes").strip().lower() in ("yes", "true", "on", "1"),
+                        restore=sec.get("restore", "").strip())
+            if not task["image"] or not task["command"] or not task["output"] or "/" in task["output"]:
+                raise ValueError("image, command and output (a plain file name) are needed")
+            tasks[name] = task
+        except (KeyError, ValueError, configparser.Error) as e:
+            problems.append(f"{path}: {e}")
+    return tasks, problems
+
+
+def image_repository(image):
+    """The image without registry host, tag and digest kept as written otherwise: docker.io/library/postgres:19 -> library/postgres."""
+    repo = (image or "").rsplit("@", 1)[0]
+    if ":" in repo.rsplit("/", 1)[-1]:
+        repo = repo.rsplit(":", 1)[0]
+    parts = repo.split("/")
+    if len(parts) > 1 and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
+        parts = parts[1:]
+    return "/".join(parts)
+
+
+def task_matches(task, image):
+    repo = image_repository(image)
+    names = {repo, repo.rsplit("/", 1)[-1], "/".join(repo.split("/")[-2:])}
+    if repo.startswith("library/"):
+        names.add(repo[len("library/"):])
+    return any(fnmatch.fnmatchcase(n, pat) for pat in task["image"] for n in names)
+
+
+def run_task(vmid, task, dest, timeout):
+    """Run the task's command inside container `vmid` through `pve-ctr exec`, writing its output to `dest` (gzip when the task says
+    so). Returns (status, stderr text); status 0 is a command that finished."""
+    cmd = ["pve-ctr", "exec", str(vmid)] + (["-u", task["user"]] if task["user"] else []) + ["--"] + task["command"]
+    opener = (lambda: gzip.open(dest, "wb", compresslevel=6)) if task["compress"] else (lambda: open(dest, "wb"))
+    with open(dest + ".err", "w+") as err, opener() as out:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, stdin=subprocess.DEVNULL)
+        try:
+            deadline = datetime.datetime.now() + datetime.timedelta(seconds=timeout)
+            while True:
+                chunk = proc.stdout.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+                if datetime.datetime.now() > deadline:
+                    proc.kill()
+                    proc.wait()
+                    return 124, f"gave up after {timeout // 60} minutes"
+            status = proc.wait()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        err.seek(0)
+        return status, err.read()[-300:]
+
+
 class Backup:
-    def __init__(self, values, run=sh):
-        self.v, self.run = values, run
+    def __init__(self, values, run=sh, task_runner=run_task, containers=None, tasks=None):
+        self.v, self.run, self.task_runner, self._containers = values, run, task_runner, containers
+        self.tasks, self.task_problems = (tasks, []) if tasks is not None else read_tasks()
+
+    # ---- which tasks a container gets
+    def containers(self):
+        """{folder: container} from `pve-ctr ls --json`; empty when that cannot be read (tasks are then skipped, not a failure)."""
+        if self._containers is None:
+            r = self.run(["pve-ctr", "ls", "--json"], check=False)
+            try:
+                self._containers = {c["folder"]: c for c in json.loads(r.stdout or "[]") if c.get("folder")}
+            except (ValueError, TypeError, KeyError):
+                self._containers = {}
+        return self._containers
+
+    def tasks_for(self, folder):
+        """[(vmid, task)] to run for this folder. BACKUP_TASK_MAP (VMID=task,...) assigns a task whatever the image; otherwise
+        BACKUP_TASKS: none, auto (every task whose image matches) or task names (only those, still matched by image)."""
+        ct = self.containers().get(folder)
+        if not ct:
+            return []
+        vmid = str(ct["vmid"])
+        chosen = {}
+        for item in (self.v["BACKUP_TASK_MAP"] or "").split(","):
+            who, sep, name = item.strip().partition("=")
+            if sep and who.strip() == vmid and name.strip() in self.tasks:
+                chosen[name.strip()] = self.tasks[name.strip()]
+        mode = (self.v["BACKUP_TASKS"] or "none").strip().lower()
+        if mode != "none":
+            allowed = None if mode == "auto" else {x.strip() for x in mode.split(",")}
+            for name, task in self.tasks.items():
+                if (allowed is None or name in allowed) and task_matches(task, ct.get("image", "")):
+                    chosen[name] = task
+        return [(ct["vmid"], t) for _, t in sorted(chosen.items())]
+
+    def make_dump(self, folder, todo):
+        """Run each task into a directory of its own. Returns (directory or None, [failures], [notes])."""
+        directory = os.path.join(self.v["BACKUP_DUMP_DIR"], folder)
+        shutil.rmtree(directory, ignore_errors=True)
+        os.makedirs(directory, mode=0o700)
+        failures, notes, manifest = [], [], []
+        for vmid, task in todo:
+            name = task["output"] + (".gz" if task["compress"] else "")
+            dest = os.path.join(directory, name)
+            status, text = self.task_runner(vmid, task, dest, self.v["BACKUP_TIMEOUT_MIN"] * 60)
+            if os.path.exists(dest + ".err"):
+                os.unlink(dest + ".err")
+            if status != 0:
+                if os.path.exists(dest):
+                    os.unlink(dest)
+                if "was made without exec" in text:
+                    notes.append(f"{task['name']} skipped: VM {vmid} has no exec (pve-ctr update {vmid} --exec yes)")
+                else:
+                    failures.append(f"{task['name']} failed (status {status}): {text.strip()[-200:]}")
+                continue
+            if os.path.getsize(dest) < (30 if task["compress"] else 1):  # an empty gzip file is 20 bytes
+                os.unlink(dest)
+                failures.append(f"{task['name']} produced nothing")
+                continue
+            notes.append(f"{task['name']} {os.path.getsize(dest) // 1024} KiB")
+            manifest.append(dict(task=task["name"], file=name, vmid=vmid, command=task["command"], user=task["user"],
+                                 restore=task["restore"].format(vmid=vmid, file=name) if task["restore"] else ""))
+        if not manifest:
+            shutil.rmtree(directory, ignore_errors=True)
+            return None, failures, notes
+        with open(os.path.join(directory, "manifest.json"), "w") as f:
+            json.dump(manifest, f, indent=1)
+        return directory, failures, notes
 
     # ---- the backup server
     def env(self):
@@ -111,8 +271,13 @@ class Backup:
         mount = os.path.join(MOUNT_ROOT, folder)
         mounted = False
         made = False
+        dump_dir = None
+        dump_failures, dump_notes = [], []
         started = datetime.datetime.now()
         try:
+            todo = self.tasks_for(folder)
+            if todo:
+                dump_dir, dump_failures, dump_notes = self.make_dump(folder, todo)
             self.ceph("subvolume", "snapshot", "create", v["CEPHFS"], folder, snap, "--group_name", v["SUBVOLUME_GROUP"])
             made = True
             os.makedirs(mount, exist_ok=True)
@@ -124,13 +289,15 @@ class Backup:
             if len(inside) != 1:
                 return False, f"expected one directory in the snapshot, found {inside}"
             source = os.path.join(mount, ".snap", snap, inside[0])
-            self.client("backup", f"folder.pxar:{source}", "--backup-type", "host", "--backup-id", PREFIX + folder,
+            archives = [f"folder.pxar:{source}"] + ([f"dump.pxar:{dump_dir}"] if dump_dir else [])
+            self.client("backup", *archives, "--backup-type", "host", "--backup-id", PREFIX + folder,
                         timeout=v["BACKUP_TIMEOUT_MIN"] * 60)
             pruned = self.client("prune", self.group(folder), "--keep-daily", str(v["BACKUP_KEEP_DAILY"]),
                                  "--keep-weekly", str(v["BACKUP_KEEP_WEEKLY"]), check=False)
             note = "" if pruned.returncode == 0 else f"; backed up, but pruning failed: {(pruned.stderr or '').strip()[-200:]}"
             took = (datetime.datetime.now() - started).total_seconds()
-            return pruned.returncode == 0, f"backed up in {took:.0f} s{note}"
+            extra = "".join("; " + x for x in dump_notes + dump_failures)
+            return pruned.returncode == 0 and not dump_failures, f"backed up in {took:.0f} s{extra}{note}"
         except subprocess.TimeoutExpired:
             return False, f"gave up after {v['BACKUP_TIMEOUT_MIN']} minutes"
         except subprocess.CalledProcessError as e:
@@ -138,6 +305,8 @@ class Backup:
         except OSError as e:
             return False, str(e)
         finally:
+            if dump_dir:
+                shutil.rmtree(dump_dir, ignore_errors=True)
             if mounted:
                 self.run(["umount", mount], check=False)
             if os.path.isdir(mount):
@@ -173,15 +342,21 @@ def run_cmd(b, opts):
         return 0
     if opts.dry_run:
         print("dry run: would back up " + ", ".join(chosen) + f" to {b.v['BACKUP_REPOSITORY']}; nothing was changed")
+        for folder in chosen:
+            todo = [t["name"] for _, t in b.tasks_for(folder)]
+            if todo:
+                print(f"  {folder}: and run the task{'s' if len(todo) > 1 else ''} {', '.join(todo)}")
         return 0
-    failed = []
+    failed = [f"task file {x}" for x in b.task_problems]  # a broken task file would otherwise mean a backup that quietly lacks a dump
+    for problem in b.task_problems:
+        print(f"FAIL task file {problem}", flush=True)
     for folder in chosen:
         ok, message = b.backup_folder(folder)
         print(f"{'ok  ' if ok else 'FAIL'} {folder}: {message}", flush=True)
         if not ok:
             failed.append(f"{folder}: {message}")
     if failed:
-        alert(f"pve-ctr-backup on {os.uname().nodename}: {len(failed)} of {len(chosen)} folder backups failed:\n" + "\n".join(failed))
+        alert(f"pve-ctr-backup on {os.uname().nodename}: {len(failed)} problems in a run of {len(chosen)} folders:\n" + "\n".join(failed))
         return 1
     return 0
 
@@ -210,11 +385,39 @@ def restore_cmd(b, opts):
     if os.path.exists(opts.to) and (not os.path.isdir(opts.to) or os.listdir(opts.to)):
         die(f"{opts.to} exists and is not an empty directory; restore into a new one and copy from there")
     os.makedirs(opts.to, exist_ok=True)
+    if opts.dump:
+        b.client("restore", path, "dump.pxar", opts.to)
+        print(f"restored the task output of {path} into {opts.to}")
+        try:
+            with open(os.path.join(opts.to, "manifest.json")) as f:
+                for item in json.load(f):
+                    print(f"  {item['file']} ({item['task']}, from VM {item['vmid']}): " + (item["restore"] or "no restore note was given"))
+        except (OSError, ValueError):
+            print("  (no manifest.json in the backup; the files are as the task wrote them)")
+        return 0
     b.client("restore", path, "folder.pxar", opts.to)
     print(f"restored {path} into {opts.to}")
     print("to put it back into a container folder, stop the container and copy it over the folder's contents; the owner and\n"
           "permissions are kept (restore as root)")
     return 0
+
+
+def tasks_cmd(b, opts):
+    """pve-ctr-backup tasks: the backup tasks that are defined, and which containers each would run for. Changes nothing."""
+    print(f"task files: {TASK_DIR}/*.conf")
+    for problem in b.task_problems:
+        print(f"PROBLEM {problem}")
+    if not b.tasks:
+        print("no tasks defined (the package ships none; see docs/backups.md for how to write one)")
+        return 1 if b.task_problems else 0
+    for name, t in sorted(b.tasks.items()):
+        print(f"{name}: images {', '.join(t['image'])}; runs `{shlex.join(t['command'])}`" + (f" as {t['user']}" if t["user"] else "")
+              + f"; stores {t['output']}{'.gz' if t['compress'] else ''}")
+    print(f"BACKUP_TASKS={b.v['BACKUP_TASKS']} BACKUP_TASK_MAP={b.v['BACKUP_TASK_MAP'] or '(none)'}")
+    for folder, ct in sorted(b.containers().items()):
+        todo = [t["name"] for _, t in b.tasks_for(folder)]
+        print(f"  VM {ct['vmid']} {folder} ({ct.get('image', '?')}): " + (", ".join(todo) if todo else "no task"))
+    return 1 if b.task_problems else 0
 
 
 def check_cmd(b, opts):
@@ -238,6 +441,7 @@ def main(argv=None):
     p.add_argument("--set", action="append", default=[], metavar="KEY=value", help="a setting for this run only")
     sub = p.add_subparsers(dest="action", required=True, metavar="COMMAND")
     sub.add_parser("check", help="is the server reachable with these settings?")
+    sub.add_parser("tasks", help="the backup tasks that are defined and which containers each applies to")
     r = sub.add_parser("run", help="back up the container folders")
     r.add_argument("--only", metavar="LIST", help="VM ids or folder names, comma separated")
     r.add_argument("--dry-run", action="store_true")
@@ -246,6 +450,7 @@ def main(argv=None):
     rs = sub.add_parser("restore", help="copy a backup into a new, empty directory")
     rs.add_argument("folder")
     rs.add_argument("--to", required=True, metavar="DIR")
+    rs.add_argument("--dump", action="store_true", help="restore the backup tasks' output (with manifest.json, which says how to load it) instead of the folder")
     rs.add_argument("--snapshot", metavar="TIME", help="a time from `list FOLDER`, e.g. 2026-12-19T02:42:03Z (default: the latest)")
     opts = p.parse_args(argv)
     flags = {}
@@ -262,7 +467,7 @@ def main(argv=None):
         die("must run as root (it mounts the file system and reads the server password)")
     b = Backup(values)
     try:
-        code = {"run": run_cmd, "list": list_cmd, "restore": restore_cmd, "check": check_cmd}[opts.action](b, opts)
+        code = {"run": run_cmd, "list": list_cmd, "restore": restore_cmd, "check": check_cmd, "tasks": tasks_cmd}[opts.action](b, opts)
     except subprocess.CalledProcessError as e:
         die(f"{e.cmd[0]} failed with status {e.returncode}: {((e.stderr or e.stdout or '').strip())[-300:]}")
     sys.exit(code)

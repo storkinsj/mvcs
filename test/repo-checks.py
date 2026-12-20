@@ -1,0 +1,32 @@
+#!/usr/bin/python3 -I
+"""What the repository keeps out of git, and what it must keep in: python3 -I test/repo-checks.py"""
+import os
+import subprocess
+import sys
+
+repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+bad = []
+
+
+def expect(what, ok):
+    print(("ok: " if ok else "FAIL: ") + what)
+    if not ok:
+        bad.append(what)
+
+
+def ignored(path):
+    return subprocess.run(["git", "check-ignore", "-q", path], cwd=repo).returncode == 0
+
+
+for path in ("docs/examples/backup-tasks/mydb.local.conf", "notes.local", "local/anything", "docs/local/x.conf", "pve-ctr-backup.d/a.conf",
+             "etc/pve-ctr-backup.d/postgres.conf", ".env", "prod.env.bak", "x.key", "x.pem", "backup.pw", "keys.s3keys", ".pgpass", "specifics/x.md",
+             "CLAUDE.local.md"):
+    if path == "prod.env.bak":
+        continue  # not a pattern we claim
+    expect(f"{path} is ignored", ignored(path))
+for path in ("docs/examples/backup-tasks/postgres.conf", "docs/examples/backup-tasks/redis.conf", "package/etc/pve-ctr.conf",
+             "package/usr/sbin/pve-ctr-backup", "docs/backups.md", "README.md"):
+    expect(f"{path} is not ignored", not ignored(path))
+tracked_but_ignored = subprocess.run(["git", "ls-files", "-ci", "--exclude-standard"], cwd=repo, capture_output=True, text=True).stdout.split()
+expect("no file that is tracked matches an ignore pattern", tracked_but_ignored == [])
+sys.exit(1 if bad else 0)
