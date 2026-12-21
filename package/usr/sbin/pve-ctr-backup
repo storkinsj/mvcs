@@ -29,7 +29,7 @@ code in this script:
 Nothing is built in or shipped: no task for any program comes with the package. Put the tasks you need in /etc/pve-ctr-backup.d/NAME.conf (on the node
 that runs the nightly backup) with `pve-ctr-backup add-task FILE`, which checks the file and puts it there (BACKUP_TASK_DIR changes the
 directory; `enabled = no` in a file switches that task off). Examples for PostgreSQL (tested) and Redis (not tested) are in
-docs/examples/backup-tasks/ in the project, and docs/backups.md says how to write and test one. BACKUP_TASKS (auto, none, or task
+docs/examples/backup-tasks/ in the project, and docs/backups.md (installed as /usr/share/doc/pve-microvm-local/backups.md) says how to write and test one. BACKUP_TASKS (auto, none, or task
 names) says which tasks run, and BACKUP_TASK_MAP (VMID=task,...) gives a container a task whatever its image. `pve-ctr-backup tasks`
 shows the tasks and which containers each applies to. A container made without exec is skipped with a note (turn exec on with
 `pve-ctr update VMID --exec yes`); a task that fails still lets the folder be backed up, and counts as a failure.
@@ -429,7 +429,7 @@ def tasks_cmd(b, opts):
     for problem in b.task_problems:
         print(f"PROBLEM {problem}")
     if not b.tasks:
-        print("no tasks defined (the package ships none; see docs/backups.md for how to write one)")
+        print("no tasks defined (the package ships none; see /usr/share/doc/pve-microvm-local/backups.md, or docs/backups.md in the project, for how to write one)")
         return 1 if b.task_problems else 0
     for name, t in sorted(b.tasks.items()):
         print(f"{name}: images {', '.join(t['image'])}; runs `{shlex.join(t['command'])}`" + (f" as {t['user']}" if t["user"] else "")

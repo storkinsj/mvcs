@@ -80,7 +80,8 @@ restores it. For anything inside a container that needs its own backup (a databa
 is a small file in `/etc/pve-ctr-backup.d/` **on the node that runs the backup**, naming the images it applies to and a command to run
 inside the container; `pve-ctr-backup add-task FILE` checks a file and puts it there. No program is built in or shipped; a tested PostgreSQL example and an untested Redis one are in
 `docs/examples/backup-tasks/`. The step-by-step guide, including where task files live, how to keep your own out of git and how to
-restore, is [docs/backups.md](docs/backups.md).
+restore, is [docs/backups.md](docs/backups.md). That file is also an assistant skill (the same text, linked as
+`.claude/skills/pve-ctr-backups/SKILL.md`), and the package installs it on every node under `/usr/share/doc/pve-microvm-local/`.
 
 ## Where everything lives
 

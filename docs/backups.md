@@ -1,3 +1,8 @@
+---
+name: pve-ctr-backups
+description: Set up, check or change backups for pve-ctr containers (pve-microvm-local): the Proxmox Backup Server settings, the nightly systemd timer on one node, backup tasks that run a command inside a container (a database dump), and restores. Use when someone asks how to back up or restore a pve-ctr container, add a database dump, move or change the backup timer, or find where backup files live.
+---
+
 # Backups
 
 What `pve-ctr-backup` does, how to set it up, how to restore, and how to hook in a backup of your own for a program running inside a
@@ -8,7 +13,7 @@ worked PostgreSQL example, which was tested, is at the end.
 > enabled `pve-ctr-backup.timer`). The package does not create that directory, it is not shared between nodes, and it is outside this
 > repository. Do not hunt for it: `pve-ctr-backup add-task FILE` checks a task file and puts it there for you, and
 > `pve-ctr-backup tasks` prints the directory and whether this node has the timer. The settings file is `/etc/pve-ctr.conf`;
-> everything else is listed in "Where everything lives" in the [README](../README.md).
+> everything else is listed in "Where everything lives" in the README.
 
 ## What is, and is not, backed up
 
@@ -166,14 +171,14 @@ file, in the process list and in the manifest of every backup.
 
 ## Worked example: PostgreSQL (tested)
 
-This is `docs/examples/backup-tasks/postgres.conf`. It was tested on a real node against a real backup server with the official
+This is `examples/backup-tasks/postgres.conf`. It was tested on a real node against a real backup server with the official
 `postgres` image: a container with a table of 500 rows was backed up, the dump restored from the server, the table dropped, the dump
 loaded with the restore note's own command, and 500 rows counted.
 
 1. The container needs exec: `pve-ctr update VMID --exec yes` (a restart, so choose the moment), unless it was made after exec existed.
-2. On the node that runs the timer, from a copy of the project (or save the example file anywhere on the node):
+2. On the node that runs the timer (the package installs the example files next to this guide):
 
-        pve-ctr-backup add-task docs/examples/backup-tasks/postgres.conf
+        pve-ctr-backup add-task /usr/share/doc/pve-microvm-local/examples/backup-tasks/postgres.conf
 
 3. `pve-ctr-backup tasks` shows `postgres` and that your container gets it. `pve-ctr-backup run --only VMID` makes one backup.
 4. The backup of the folder then holds two archives: `folder.pxar` (the files) and `dump.pxar` (`pg_dumpall.sql.gz` and the manifest).
@@ -188,10 +193,30 @@ different `output` and a different `restore` note (`pg_restore`).
 
 ## Other examples
 
-In the project, not installed: [docs/examples/backup-tasks/](examples/backup-tasks/).
+Example task files are in [examples/backup-tasks/](examples/backup-tasks/): `docs/examples/backup-tasks/` in the project, and
+`/usr/share/doc/pve-microvm-local/examples/backup-tasks/` on a node where the package is installed. They are documentation: nothing
+runs until you install one with `pve-ctr-backup add-task`.
 
 - `redis.conf`: `redis-cli --rdb -`. **Not tested.** It relies on that command writing the snapshot to standard output; check it with
   step 1 of "Write and test one" before you rely on it.
 
 Copy the one you need to `/etc/pve-ctr-backup.d/` and adjust it. If you test another program, a pull request that adds an example
 (with the words "tested on ...") is welcome.
+
+## Working with an AI assistant
+
+This file is also an assistant skill: it is the same text, not a copy. In the project it is found as
+`.claude/skills/pve-ctr-backups/SKILL.md` (a link to this file), so Claude Code started in a clone of the project has it. The package
+installs it as `/usr/share/doc/pve-microvm-local/skills/pve-ctr-backups/SKILL.md`; to make it available on a node for your own user:
+
+    mkdir -p ~/.claude/skills && ln -s /usr/share/doc/pve-microvm-local/skills/pve-ctr-backups ~/.claude/skills/pve-ctr-backups
+
+If you give this to an assistant, these are the rules it should work by:
+
+- Backups are optional. Ask what the person wants first (folder backups only, or also a dump) and which node runs the timer.
+- Try each command by hand before writing it into a task; do the first run with `--dry-run` or `--only` for one container; do a test
+  restore, and tell the person plainly which steps were not tested.
+- Ask before anything that restarts a production container (`pve-ctr update VMID --exec yes`), touches `/etc/pve`, or runs `apt`.
+- Test on a spare container, destroy it afterwards, and forget any test backups from the server by their exact names.
+- Never put a secret in a task file, on a command line, in a note, or in a file under version control. In a clone of the project, name
+  site-specific files `*.local.conf` so git ignores them, and keep your own node and container names out of anything committed.

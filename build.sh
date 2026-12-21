@@ -5,6 +5,12 @@ cd "$(dirname "$0")"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 cp -r package/. "$tmp/"
 find "$tmp" -name __pycache__ -type d -prune -exec rm -rf {} +  # never ship byte code from a local test run
+# the backup guide, its examples and the assistant skill (a link to the guide, as in the repository)
+doc=$tmp/usr/share/doc/pve-microvm-local
+install -D -m 644 docs/backups.md "$doc/backups.md"
+for f in docs/examples/backup-tasks/*.conf; do install -D -m 644 "$f" "$doc/examples/backup-tasks/$(basename "$f")"; done
+install -d "$doc/skills/pve-ctr-backups"
+ln -s ../../backups.md "$doc/skills/pve-ctr-backups/SKILL.md"
 install -d "$tmp/usr/lib/pve-microvm/patches"
 install -m 644 patches/*.patch "$tmp/usr/lib/pve-microvm/patches/"
 # our own guest kernel and init, when they have been built: pve-ctr-setup node copies them to the template directory

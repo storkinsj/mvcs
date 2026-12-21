@@ -9,7 +9,7 @@ Run OCI container images as QEMU `microvm` guests on the 4-node PVE 9.2 cluster 
 reusing credativ's work (https://github.com/credativ/FrOSCon2026-microvm, MIT), with **minimal maintenance**:
 stock Proxmox, normal `apt` upgrades, and as little owned code as possible (~300 lines plus one patch).
 
-Note: there is no PVE "9.4"; the newest release found is 9.2 (kernel 7.0), which the cluster runs.
+Note: the newest release found is 9.2 (kernel 7.0), which the cluster runs.
 
 ## Decision: when *not* to use microVMs
 
