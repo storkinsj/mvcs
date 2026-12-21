@@ -9,8 +9,11 @@ find "$tmp" -name __pycache__ -type d -prune -exec rm -rf {} +  # never ship byt
 doc=$tmp/usr/share/doc/pve-microvm-local
 install -D -m 644 docs/backups.md "$doc/backups.md"
 for f in docs/examples/backup-tasks/*.conf; do install -D -m 644 "$f" "$doc/examples/backup-tasks/$(basename "$f")"; done
-install -d "$doc/skills/pve-ctr-backups"
-ln -s ../../backups.md "$doc/skills/pve-ctr-backups/SKILL.md"
+install -D -m 644 docs/storage.md "$doc/storage.md"
+for s in backups storage; do
+  install -d "$doc/skills/pve-ctr-$s"
+  ln -s "../../$s.md" "$doc/skills/pve-ctr-$s/SKILL.md"
+done
 install -d "$tmp/usr/lib/pve-microvm/patches"
 install -m 644 patches/*.patch "$tmp/usr/lib/pve-microvm/patches/"
 # our own guest kernel and init, when they have been built: pve-ctr-setup node copies them to the template directory

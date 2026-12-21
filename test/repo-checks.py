@@ -29,15 +29,16 @@ for path in ("docs/examples/backup-tasks/postgres.conf", "docs/examples/backup-t
     expect(f"{path} is not ignored", not ignored(path))
 tracked_but_ignored = subprocess.run(["git", "ls-files", "-ci", "--exclude-standard"], cwd=repo, capture_output=True, text=True).stdout.split()
 expect("no file that is tracked matches an ignore pattern", tracked_but_ignored == [])
-# the backup guide is also the assistant skill: one file, reached by two names
-skill = os.path.join(repo, ".claude", "skills", "pve-ctr-backups", "SKILL.md")
-guide = os.path.join(repo, "docs", "backups.md")
-expect("the skill name is a link to the guide, not a copy", os.path.islink(skill) and os.path.samefile(skill, guide)
-       and os.readlink(skill) == "../../../docs/backups.md")
-lines = open(guide).read().split("\n")
-front = lines[1:lines.index("---", 1)] if lines[0] == "---" else []
-fields = dict(l.split(": ", 1) for l in front if ": " in l)
-expect("the guide starts with skill front matter: a name equal to the skill's directory and a description",
-       fields.get("name") == "pve-ctr-backups" and len(fields.get("description", "")) > 80)
-expect("the front matter holds nothing but name and description", sorted(fields) == ["description", "name"])
+# each guide that is also an assistant skill: one file, reached by two names
+for topic in ("backups", "storage"):
+    skill = os.path.join(repo, ".claude", "skills", f"pve-ctr-{topic}", "SKILL.md")
+    guide = os.path.join(repo, "docs", f"{topic}.md")
+    expect(f"the {topic} skill name is a link to the guide, not a copy", os.path.islink(skill) and os.path.samefile(skill, guide)
+           and os.readlink(skill) == f"../../../docs/{topic}.md")
+    lines = open(guide).read().split("\n")
+    front = lines[1:lines.index("---", 1)] if lines[0] == "---" else []
+    fields = dict(l.split(": ", 1) for l in front if ": " in l)
+    expect(f"the {topic} guide starts with skill front matter: a name equal to the skill's directory and a description",
+           fields.get("name") == f"pve-ctr-{topic}" and len(fields.get("description", "")) > 80)
+    expect(f"the {topic} front matter holds nothing but name and description", sorted(fields) == ["description", "name"])
 sys.exit(1 if bad else 0)

@@ -117,6 +117,7 @@ Used by it but not installed by the package:
 | `patches/`, `tools/` | the `qemu-server` patches and the scripts that make them |
 | `test/` | `test/run-all.sh` runs every `test/*-checks.py` (each with `python3 -I`), the Go checks in `ctr-init/` and `gitleaks`; it needs no cluster. The same runs on every push and pull request (`.github/workflows/test.yml`). An optional git-ignored `site-patterns.local` (one regular expression per line) makes it also fail when a committed file contains your own node names or addresses |
 | `docs/micro-vm-container-design.md` | the design and the decisions behind it |
+| `docs/storage.md` | the storage guide, also an assistant skill (`.claude/skills/pve-ctr-storage/SKILL.md` links to it) |
 | `docs/storage-pilot.md` | the build log: what was tried, measured and decided, newest last |
 
 ## Licence and credit
