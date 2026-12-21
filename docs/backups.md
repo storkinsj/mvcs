@@ -4,6 +4,12 @@ What `pve-ctr-backup` does, how to set it up, how to restore, and how to hook in
 container (a database dump, say). Nothing here is specific to one program: the package ships no backup task for any of them. A
 worked PostgreSQL example, which was tested, is at the end.
 
+> **Where your backup tasks go: `/etc/pve-ctr-backup.d/NAME.conf`, on the node that runs the nightly backup** (the node where you
+> enabled `pve-ctr-backup.timer`). The package does not create that directory, it is not shared between nodes, and it is outside this
+> repository. Do not hunt for it: `pve-ctr-backup add-task FILE` checks a task file and puts it there for you, and
+> `pve-ctr-backup tasks` prints the directory and whether this node has the timer. The settings file is `/etc/pve-ctr.conf`;
+> everything else is listed in "Where everything lives" in the [README](../README.md).
+
 ## What is, and is not, backed up
 
 | Part of a container | Backed up by |
@@ -34,12 +40,39 @@ task (below) gives you a second, logical copy.
    `pve-ctr config` shows every value and where it came from. The password never appears on a command line.
 4. `pve-ctr-backup check` says whether the server answers with these settings. It changes nothing.
 5. `pve-ctr-backup run --dry-run` says what would be backed up, including which tasks would run. Then `pve-ctr-backup run`.
-6. To run it nightly, enable the timer on **one** node: `systemctl enable --now pve-ctr-backup.timer` (02:00, up to 10 minutes of
-   random delay). The package does not enable it. A failure exits non-zero, shows in `systemctl --failed` and the journal, and pages
-   through the same notifier as the other `pve-ctr` alerts.
+6. To run it nightly, enable the timer on **one** node (see "The timer" below).
 
 Each folder is one backup group on the server, `host/pve-ctr-<folder>`, deduplicated, so a daily run of a folder that barely changed
 sends almost nothing. After a successful backup the group is pruned to the daily and weekly copies you set.
+
+## The timer
+
+Backups are optional and off until you set them up: the package installs a systemd service and timer but does not enable them, and
+with `BACKUP_REPOSITORY` empty nothing is backed up. If you do not want backups, do nothing.
+
+The timer is the system's own, `pve-ctr-backup.timer`, which runs `pve-ctr-backup.service` (`pve-ctr-backup run`). Run it on **one**
+node only: the folders are in the cluster file system, so any node can back up all of them, and two nodes would do the work twice.
+
+    systemctl enable --now pve-ctr-backup.timer           turn it on (02:00, up to 10 minutes of random delay)
+    systemctl list-timers pve-ctr-backup.timer            when it runs next, and when it last ran
+    systemctl start pve-ctr-backup.service                run it now, as the timer would
+    journalctl -u pve-ctr-backup.service -e               what the last runs said
+    systemctl disable --now pve-ctr-backup.timer          turn it off
+
+To change the time without editing the packaged file, `systemctl edit pve-ctr-backup.timer` and put in the override:
+
+    [Timer]
+    OnCalendar=
+    OnCalendar=*-*-* 03:30
+
+The empty line clears the packaged time; without it both would apply.
+
+A failure exits non-zero, shows in `systemctl --failed` and the journal, and pages through the same notifier as the other `pve-ctr`
+alerts.
+
+**Moving the timer to another node:** enable it there, disable it here, and copy the backup task files too, because they are read
+on the node that runs the backup (`pve-ctr-backup add-task` on the new node, or copy the directory). The settings in
+`/etc/pve-ctr.conf` and the password file must be on that node as well. `pve-ctr-backup tasks` on the new node shows what it would run.
 
 ## Look and restore
 
@@ -76,13 +109,17 @@ program's own tool is in the image.
 - `restore` is a note for the person restoring, not something that runs. `{vmid}` and `{file}` are filled in.
 - The command gets no shell, so pipes and redirections do not work in it; the output is whatever it writes to standard output.
 
-### Where task files live
+### Where task files live, and how to put one there
 
 - **On the node that runs the backup**, in `/etc/pve-ctr-backup.d/NAME.conf`, where `NAME` is the task's name. The package creates
   neither the directory nor any file in it, and an upgrade or removal never touches them.
+- The easy way: `pve-ctr-backup add-task FILE` (on that node). It checks the file, creates the directory if needed, installs the file as
+  `NAME.conf` (the file's name without `.conf` or `.local.conf`, or `--name`), refuses to replace one unless you add `--force`, and tells
+  you when this node does not have the timer, so you know to run it on the node that does.
 - That directory belongs to one node; it is not in the cluster file system. Only the node with the timer reads it. **If you move the
-  timer to another node, copy the directory with it**, or the dumps stop without any error (`pve-ctr-backup tasks` shows what a node
+  timer to another node, put the task files there too**, or the dumps stop without any error (`pve-ctr-backup tasks` shows what a node
   would run).
+- To keep them somewhere else, for example a directory you share between nodes, set `BACKUP_TASK_DIR`.
 - Keep your own copy somewhere you already keep configuration: your configuration management, or a private repository. The copy is
   what restores your backup setup after reinstalling the node.
 
@@ -104,7 +141,7 @@ file, in the process list and in the manifest of every backup.
         pve-ctr exec 123 -u postgres -- pg_dumpall --clean --if-exists | gzip | wc -c
 
    It must exit 0 and print something sensible.
-2. Write the file in `/etc/pve-ctr-backup.d/`.
+2. Write the file anywhere and install it with `pve-ctr-backup add-task FILE` (which also checks it).
 3. `pve-ctr-backup tasks` lists the tasks and, for each container, the ones it gets. A file with a mistake is reported there.
 4. `pve-ctr-backup run --only 123` backs up one container. Check `pve-ctr-backup list`, then restore into a scratch directory:
    `pve-ctr-backup restore FOLDER --to /root/scratch --dump`. It prints each file's restore note. Try the note on a spare container
@@ -114,6 +151,7 @@ file, in the process list and in the manifest of every backup.
 
 - `BACKUP_TASKS`: `auto` (the default: every task whose `image` matches), `none`, or task names, comma separated.
 - `BACKUP_TASK_MAP`: `VMID=task,VMID=task` gives a container a task whatever its image, for a database in a custom image.
+- `BACKUP_TASK_DIR` (default `/etc/pve-ctr-backup.d`): where the task files are read from.
 - `BACKUP_DUMP_DIR` (default `/var/tmp/pve-ctr-backup`): where the output is written on the node before it is sent. It needs room for the
   largest output and is emptied afterwards.
 - `BACKUP_TIMEOUT_MIN` (default 120) bounds each task and each folder.
@@ -133,10 +171,9 @@ This is `docs/examples/backup-tasks/postgres.conf`. It was tested on a real node
 loaded with the restore note's own command, and 500 rows counted.
 
 1. The container needs exec: `pve-ctr update VMID --exec yes` (a restart, so choose the moment), unless it was made after exec existed.
-2. On the node that runs the timer:
+2. On the node that runs the timer, from a copy of the project (or save the example file anywhere on the node):
 
-        mkdir -p /etc/pve-ctr-backup.d
-        cp postgres.conf /etc/pve-ctr-backup.d/postgres.conf    # from docs/examples/backup-tasks/ in the project
+        pve-ctr-backup add-task docs/examples/backup-tasks/postgres.conf
 
 3. `pve-ctr-backup tasks` shows `postgres` and that your container gets it. `pve-ctr-backup run --only VMID` makes one backup.
 4. The backup of the folder then holds two archives: `folder.pxar` (the files) and `dump.pxar` (`pg_dumpall.sql.gz` and the manifest).

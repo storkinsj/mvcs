@@ -90,6 +90,7 @@ SETTINGS = [
     ("BACKUP_KEEP_WEEKLY", 4, int, None, "weekly backups of a folder pve-ctr-backup keeps"),
     ("BACKUP_TIMEOUT_MIN", 120, int, None, "minutes pve-ctr-backup waits for one folder before it gives up on it"),
     ("BACKUP_TASKS", "auto", str, None, "backup tasks (commands run inside a container with pve-ctr exec, see docs/backups.md): auto (every task whose image matches), none, or task names comma separated (pve-ctr-backup)"),
+    ("BACKUP_TASK_DIR", "/etc/pve-ctr-backup.d", str, None, "directory of the backup task files (*.conf); read on the node that runs the backup, so it is per node unless you point this at a shared directory (pve-ctr-backup)"),
     ("BACKUP_TASK_MAP", "", str, None, "give a container a task whatever its image: VMID=task,VMID=task (pve-ctr-backup)"),
     ("BACKUP_DUMP_DIR", "/var/tmp/pve-ctr-backup", str, None, "where pve-ctr-backup writes the output of backup tasks on the node before sending it; needs room for it"),
 ]

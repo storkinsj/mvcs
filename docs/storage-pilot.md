@@ -353,8 +353,8 @@ now has to be asked for with `--data-size` (before, `--volume` alone made one). 
 group (it was `/ctr` whatever the group was; unchanged with the default). Two creates at the same moment could pick the same address;
 `pve-ctr check` and the next create report it.
 
-First real container made this way: VM 122 `pgsql` on node3 (`postgres:19-alpine`, folder `122-pgsql`, 32 GiB, address 10.4.0.30 given
-by hand because it ran on 0.13.1), group `svc-postgres`, password in `/root/ctr-122.pgpass` on node3 (mode 600).
+First real container made this way: a PostgreSQL one on node3 (`postgres:19-alpine`, 32 GiB folder, address given by hand because it ran on
+0.13.1), group `svc-postgres`, its password in a root-only file on node3 (mode 600).
 
 ## Image update and rollback (pve-microvm-local 0.15.0)
 
@@ -413,12 +413,12 @@ router advertisements is switched on for that network on the router. The VM fire
 
 Two containers were made with `pve-ctr create` and now run for real use.
 
-- **PostgreSQL** (VM 122): image `postgres:19-alpine`, 32 GiB folder, the NFS server and the storage address chosen automatically.
-- **S3** (VM 123): image `chrislusf/seaweedfs` (its default command, `weed mini`, serves S3 on port 8333 and keeps everything in
+- **PostgreSQL**: image `postgres:19-alpine`, 32 GiB folder, the NFS server and the storage address chosen automatically.
+- **S3**: image `chrislusf/seaweedfs` (its default command, `weed mini`, serves S3 on port 8333 and keeps everything in
   `/data`), 130 GiB folder, `--volume /data --quota 130`, access and secret key passed with `--env AWS_ACCESS_KEY_ID` and
   `--env AWS_SECRET_ACCESS_KEY`. MinIO was not used: it no longer publishes images that can be pulled. The keys were generated and kept in a
   root-only file on the node that made the container (`/root/ctr-VMID.s3keys`); they are not in any repository file.
-- **Where a container is made** is chosen by `pve-ctr create` (see "Choosing the node"): VM 123 was built on the node that ran the command
+- **Where a container is made** is chosen by `pve-ctr create` (see "Choosing the node"): the S3 container was built on the node that ran the command
   and moved stopped to the node with the most free memory, then started there.
 - **Fixed address:** a container asks DHCP once at boot and never renews, so a router that forgets the lease can give the address to
   another device. Both containers got a fixed address with `pve-ctr update VMID --ip ADDRESS/BITS,GATEWAY,DNS` (the MAC and the data do not
@@ -565,7 +565,7 @@ line to the systemd journal with the identifier `pve-ctr` and the fields `CTR_VM
     pve-ctr logs 122 -n 500               the last 500 lines
     pve-ctr logs 122 --since '1 hour ago' everything since then (--until too; journalctl's time formats)
     pve-ctr logs 122 --plain              only the text, no time stamps
-    pve-ctr logs 122 --node node2         only one node's journal
+    pve-ctr logs 200 --node node2         only one node's journal
 
 The lines are kept in the journal of the node the container ran on, and a container that moved has lines on several. So by default every
 node is asked, at the same time, and the lines are merged by time into one history, with the node in the second column (a node that is down
@@ -602,7 +602,7 @@ lines are lost, which means a runaway container can push older entries of other 
     pve-ctr ls --json           everything about each one, for scripts
 
     VMID  NAME   NODE   STATUS   CPU  MEM    IMAGE                                 ADDRESS        EXPOSED  GROUPS
-    122   pgsql  node1  running  2    1024M  docker.io/library/postgres:19-alpine  192.0.2.188  -        svc-postgres
+    200   db     node1  running  2    1024M  docker.io/library/postgres:19-alpine  192.0.2.188  -        svc-postgres
 
 It reads the VM configs and the firewall files, which every node can see, so it runs anywhere in the cluster, needs no ssh and changes nothing.
 Only VMs made by `pve-ctr create` are listed. `ADDRESS` is the fixed address set with `update --ip`, or `dhcp` when the container takes
@@ -697,7 +697,7 @@ with that right alone here). To schedule it, enable the timer on ONE node: `syst
 02:00 with up to 10 minutes of random delay; the package does not enable it). A failure exits non-zero, which shows in the journal and
 in `systemctl --failed`, and sends an alert through the same notifier as the other pve-ctr alerts.
 
-Restore. `pve-ctr-backup restore 122-pgsql --to /somewhere/new` writes the files, with owners and modes (run as root), into a directory
+Restore. `pve-ctr-backup restore 200-db --to /somewhere/new` writes the files, with owners and modes (run as root), into a directory
 that must not exist or be empty. To put them into a container: make a spare container with the same image, volume and a new folder
 (`pve-ctr create ... --folder NEW`), mount that folder's CephFS path read-write on a node, copy the restored tree into it with
 `rsync -a --numeric-ids`, unmount, start the container. Tested 2026-12-19 with the PostgreSQL 19 container's folder (129 MB, 3236

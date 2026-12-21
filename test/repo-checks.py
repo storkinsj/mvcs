@@ -20,7 +20,7 @@ def ignored(path):
 
 for path in ("docs/examples/backup-tasks/mydb.local.conf", "notes.local", "local/anything", "docs/local/x.conf", "pve-ctr-backup.d/a.conf",
              "etc/pve-ctr-backup.d/postgres.conf", ".env", "prod.env.bak", "x.key", "x.pem", "backup.pw", "keys.s3keys", ".pgpass", "specifics/x.md",
-             "CLAUDE.local.md"):
+             "CLAUDE.local.md", "site-patterns.local"):
     if path == "prod.env.bak":
         continue  # not a pattern we claim
     expect(f"{path} is ignored", ignored(path))

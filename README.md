@@ -77,12 +77,36 @@ backup server) in `/etc/pve-ctr.conf`: the file lists every setting, commented o
 
 `pve-ctr-backup` backs up each container's data folder from a CephFS snapshot to a Proxmox Backup Server, nightly with a timer, and
 restores it. For anything inside a container that needs its own backup (a database dump, an export) there is a hook: a **backup task**
-is a small file in `/etc/pve-ctr-backup.d/` on the node that runs the backup, naming the images it applies to and a command to run
-inside the container. No program is built in or shipped; a tested PostgreSQL example and an untested Redis one are in
+is a small file in `/etc/pve-ctr-backup.d/` **on the node that runs the backup**, naming the images it applies to and a command to run
+inside the container; `pve-ctr-backup add-task FILE` checks a file and puts it there. No program is built in or shipped; a tested PostgreSQL example and an untested Redis one are in
 `docs/examples/backup-tasks/`. The step-by-step guide, including where task files live, how to keep your own out of git and how to
 restore, is [docs/backups.md](docs/backups.md).
 
-## Where things are
+## Where everything lives
+
+On every node, from the package:
+
+| path | what |
+|---|---|
+| `/etc/pve-ctr.conf` | **the settings file**: every setting, commented out, with its default; the package keeps your edits on upgrade |
+| `/usr/sbin/pve-ctr`, `pve-ctr-setup`, `pve-ctr-networks`, `pve-ctr-logd`, `pve-ctr-backup`, `pve-microvm` | the commands |
+| `/usr/lib/pve-microvm/` | their libraries and the alert sender (`notify-pve`) |
+| `/usr/lib/systemd/system/pve-ctr-*.service`, `*.timer` | the quota, orphan and VLAN-guard timers (enabled by the package), the log service (enabled), and the backup service and timer (**not** enabled) |
+| `/usr/share/doc/pve-microvm-local/INSTALL.md` | the install notes |
+
+Used by it but not installed by the package:
+
+| path | what |
+|---|---|
+| `/var/lib/vz/template/qemu/vmlinuz-slim`, `ctr-init.gz` | the guest kernel and init every container boots; `pve-ctr-setup node` copies them from the package |
+| `/etc/pve-ctr-backup.d/*.conf` | **your backup tasks**, on the node that runs the nightly backup; you create them (`pve-ctr-backup add-task`) |
+| `/etc/pve/firewall/<vmid>.fw`, `/etc/pve/ctr-*`, `/etc/pve/notification-templates/default/pve-microvm-alert-*` | state kept in the cluster file system, so every node sees it: each container's firewall rules, the orphan list and mute files, the alert template |
+| `/etc/network/interfaces.d/zz-ctrstor-host`, `/etc/ganesha/ganesha.conf` | written by `pve-ctr-setup` for the storage network and the NFS server |
+| `/run/pve-ctr-*`, `/var/tmp/pve-ctr-backup` | working files; emptied after each run |
+
+`pve-ctr config` prints every setting, its value and where the value came from (flag, environment, file or default).
+
+## Repository layout
 
 | path | what |
 |---|---|
@@ -90,7 +114,7 @@ restore, is [docs/backups.md](docs/backups.md).
 | `ctr-init/` | the guest init (Go) and its tests |
 | `kernel/` | the guest kernel's build and config fragment |
 | `patches/`, `tools/` | the `qemu-server` patches and the scripts that make them |
-| `test/` | checks for every script (every `test/*-checks.py`, run with `python3 -I`, and `go test` in `ctr-init/`) |
+| `test/` | `test/run-all.sh` runs every `test/*-checks.py` (each with `python3 -I`), the Go checks in `ctr-init/` and `gitleaks`; it needs no cluster. The same runs on every push and pull request (`.github/workflows/test.yml`). An optional git-ignored `site-patterns.local` (one regular expression per line) makes it also fail when a committed file contains your own node names or addresses |
 | `docs/micro-vm-container-design.md` | the design and the decisions behind it |
 | `docs/storage-pilot.md` | the build log: what was tried, measured and decided, newest last |
 

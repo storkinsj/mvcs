@@ -22,3 +22,6 @@ __pycache__/
 *.local
 local/
 pve-ctr-backup.d/
+
+# Claude Code keeps per-user permissions here
+.claude/settings.local.json

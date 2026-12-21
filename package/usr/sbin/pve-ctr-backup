@@ -26,8 +26,9 @@ code in this script:
   output   = pg_dumpall.sql                the file name in the backup (.gz is added with compress = yes, the default)
   restore  = gunzip -c {file} | pve-ctr exec {vmid} -i -u postgres -- psql -U postgres   shown by `restore --dump`
 
-Nothing is built in or shipped: no task for any program comes with the package. Put the tasks you need in /etc/pve-ctr-backup.d/NAME.conf
-(`enabled = no` in a file switches that task off). Examples for PostgreSQL (tested) and Redis (not tested) are in
+Nothing is built in or shipped: no task for any program comes with the package. Put the tasks you need in /etc/pve-ctr-backup.d/NAME.conf (on the node
+that runs the nightly backup) with `pve-ctr-backup add-task FILE`, which checks the file and puts it there (BACKUP_TASK_DIR changes the
+directory; `enabled = no` in a file switches that task off). Examples for PostgreSQL (tested) and Redis (not tested) are in
 docs/examples/backup-tasks/ in the project, and docs/backups.md says how to write and test one. BACKUP_TASKS (auto, none, or task
 names) says which tasks run, and BACKUP_TASK_MAP (VMID=task,...) gives a container a task whatever its image. `pve-ctr-backup tasks`
 shows the tasks and which containers each applies to. A container made without exec is skipped with a note (turn exec on with
@@ -62,7 +63,6 @@ MOUNT_ROOT = "/run/pve-ctr-backup"
 NOTIFY = "/usr/lib/pve-microvm/notify-pve"
 PREFIX = "pve-ctr-"
 SNAP_PREFIX = "pvectr-bk-"
-TASK_DIR = "/etc/pve-ctr-backup.d"  # the administrator's backup tasks; none are shipped
 
 
 def die(message):
@@ -75,28 +75,39 @@ def sh(cmd, env=None, timeout=None, check=True):
     return subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=timeout, check=check)
 
 
-def read_tasks(directory=None):
-    """({name: task}, [problems]) from the backup task files in the task directory (`enabled = no` skips a file).
-    A task is {name, image: [patterns], command: [argv], user, output, compress, restore}. Bad files are reported, not fatal."""
+def parse_task(path):
+    """The task in a task file: {name, image: [patterns], command: [argv], user, output, compress, restore}, or None when the file says
+    `enabled = no`. Raises ValueError (with what is wrong) for a file that cannot be used."""
     import configparser
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        cp.read(path)
+        sec = cp["task"]
+        if sec.get("enabled", "yes").strip().lower() in ("no", "false", "off", "0"):
+            return None
+        task = dict(name=os.path.basename(path)[:-5] if path.endswith(".conf") else os.path.basename(path),
+                    image=[x.strip() for x in sec["image"].split(",") if x.strip()],
+                    command=shlex.split(sec["command"]), user=sec.get("user", "").strip(), output=sec["output"].strip(),
+                    compress=sec.get("compress", "yes").strip().lower() in ("yes", "true", "on", "1"),
+                    restore=sec.get("restore", "").strip())
+    except (KeyError, configparser.Error) as e:
+        raise ValueError(f"missing or unreadable setting: {e}")
+    if not task["image"] or not task["command"] or not task["output"] or "/" in task["output"]:
+        raise ValueError("image, command and output (a plain file name) are needed")
+    return task
+
+
+def read_tasks(directory):
+    """({name: task}, [problems]) from the *.conf files in `directory`. Bad files are reported, not fatal."""
     tasks, problems = {}, []
-    for path in sorted(glob.glob(os.path.join(directory or TASK_DIR, "*.conf"))):
-        name = os.path.basename(path)[:-5]
-        cp = configparser.ConfigParser(interpolation=None)
+    for path in sorted(glob.glob(os.path.join(directory, "*.conf"))):
         try:
-            cp.read(path)
-            sec = cp["task"]
-            if sec.get("enabled", "yes").strip().lower() in ("no", "false", "off", "0"):
-                continue
-            task = dict(name=name, image=[x.strip() for x in sec["image"].split(",") if x.strip()],
-                        command=shlex.split(sec["command"]), user=sec.get("user", "").strip(), output=sec["output"].strip(),
-                        compress=sec.get("compress", "yes").strip().lower() in ("yes", "true", "on", "1"),
-                        restore=sec.get("restore", "").strip())
-            if not task["image"] or not task["command"] or not task["output"] or "/" in task["output"]:
-                raise ValueError("image, command and output (a plain file name) are needed")
-            tasks[name] = task
-        except (KeyError, ValueError, configparser.Error) as e:
+            task = parse_task(path)
+        except ValueError as e:
             problems.append(f"{path}: {e}")
+            continue
+        if task:
+            tasks[task["name"]] = task
     return tasks, problems
 
 
@@ -148,7 +159,8 @@ def run_task(vmid, task, dest, timeout):
 class Backup:
     def __init__(self, values, run=sh, task_runner=run_task, containers=None, tasks=None):
         self.v, self.run, self.task_runner, self._containers = values, run, task_runner, containers
-        self.tasks, self.task_problems = (tasks, []) if tasks is not None else read_tasks()
+        self.tasks, self.task_problems = (tasks, []) if tasks is not None else read_tasks(values["BACKUP_TASK_DIR"])
+        self.list_problem = None  # set when `pve-ctr ls --json` cannot be read
 
     # ---- which tasks a container gets
     def containers(self):
@@ -156,9 +168,12 @@ class Backup:
         if self._containers is None:
             r = self.run(["pve-ctr", "ls", "--json"], check=False)
             try:
+                if r.returncode != 0:
+                    raise ValueError(f"pve-ctr ls --json exited with status {r.returncode}: {(r.stderr or '').strip()[-200:]}")
                 self._containers = {c["folder"]: c for c in json.loads(r.stdout or "[]") if c.get("folder")}
-            except (ValueError, TypeError, KeyError):
+            except (ValueError, TypeError, KeyError) as e:
                 self._containers = {}
+                self.list_problem = f"cannot list the containers, so no backup task can be matched to one: {e}"
         return self._containers
 
     def tasks_for(self, folder):
@@ -350,6 +365,11 @@ def run_cmd(b, opts):
     failed = [f"task file {x}" for x in b.task_problems]  # a broken task file would otherwise mean a backup that quietly lacks a dump
     for problem in b.task_problems:
         print(f"FAIL task file {problem}", flush=True)
+    if b.tasks and (b.v["BACKUP_TASKS"] or "none").strip().lower() != "none":
+        b.containers()
+        if b.list_problem:  # the same: an unreadable container list must not turn into backups without their dumps
+            failed.append(b.list_problem)
+            print(f"FAIL {b.list_problem}", flush=True)
     for folder in chosen:
         ok, message = b.backup_folder(folder)
         print(f"{'ok  ' if ok else 'FAIL'} {folder}: {message}", flush=True)
@@ -404,7 +424,8 @@ def restore_cmd(b, opts):
 
 def tasks_cmd(b, opts):
     """pve-ctr-backup tasks: the backup tasks that are defined, and which containers each would run for. Changes nothing."""
-    print(f"task files: {TASK_DIR}/*.conf")
+    print(f"task files: {b.v['BACKUP_TASK_DIR']}/*.conf   (on this node only; the timer is "
+          + ("enabled here)" if timer_enabled() else "NOT enabled here, so the nightly backup runs on another node and reads that node's task files)"))
     for problem in b.task_problems:
         print(f"PROBLEM {problem}")
     if not b.tasks:
@@ -417,7 +438,40 @@ def tasks_cmd(b, opts):
     for folder, ct in sorted(b.containers().items()):
         todo = [t["name"] for _, t in b.tasks_for(folder)]
         print(f"  VM {ct['vmid']} {folder} ({ct.get('image', '?')}): " + (", ".join(todo) if todo else "no task"))
-    return 1 if b.task_problems else 0
+    if b.list_problem:
+        print(f"PROBLEM {b.list_problem}")
+    return 1 if (b.task_problems or b.list_problem) else 0
+
+
+def timer_enabled():
+    return subprocess.run(["systemctl", "is-enabled", "--quiet", "pve-ctr-backup.timer"], capture_output=True).returncode == 0
+
+
+def add_task_cmd(b, opts):
+    """pve-ctr-backup add-task FILE [--name NAME] [--force]: check a task file and put it where the backup reads it."""
+    name = opts.name or os.path.basename(opts.file).replace(".local.conf", "").replace(".conf", "")
+    if not name or "/" in name:
+        die(f"{name!r} is not a usable task name; give one with --name")
+    try:
+        task = parse_task(opts.file)
+    except ValueError as e:
+        die(f"{opts.file}: {e}")
+    except OSError as e:
+        die(str(e))
+    directory = b.v["BACKUP_TASK_DIR"]
+    dest = os.path.join(directory, name + ".conf")
+    if os.path.exists(dest) and not opts.force:
+        die(f"{dest} exists; add --force to replace it")
+    os.makedirs(directory, exist_ok=True)
+    shutil.copyfile(opts.file, dest)
+    os.chmod(dest, 0o644)
+    what = "disabled (enabled = no)" if task is None else f"images {', '.join(task['image'])}, runs `{shlex.join(task['command'])}`"
+    print(f"task {name} installed in {dest}: {what}")
+    if not timer_enabled():
+        print(f"note: pve-ctr-backup.timer is not enabled on this node. The nightly backup reads the task files of the node where it is\n"
+              f"enabled, so put the file there too (run this command there). `pve-ctr-backup tasks` shows what a node would run.")
+    print("check what would run with: pve-ctr-backup tasks")
+    return 0
 
 
 def check_cmd(b, opts):
@@ -442,6 +496,10 @@ def main(argv=None):
     sub = p.add_subparsers(dest="action", required=True, metavar="COMMAND")
     sub.add_parser("check", help="is the server reachable with these settings?")
     sub.add_parser("tasks", help="the backup tasks that are defined and which containers each applies to")
+    at = sub.add_parser("add-task", help="check a task file and put it in BACKUP_TASK_DIR (default /etc/pve-ctr-backup.d)")
+    at.add_argument("file")
+    at.add_argument("--name", help="the task's name (default: the file name without .conf or .local.conf)")
+    at.add_argument("--force", action="store_true", help="replace a task of that name")
     r = sub.add_parser("run", help="back up the container folders")
     r.add_argument("--only", metavar="LIST", help="VM ids or folder names, comma separated")
     r.add_argument("--dry-run", action="store_true")
@@ -467,7 +525,7 @@ def main(argv=None):
         die("must run as root (it mounts the file system and reads the server password)")
     b = Backup(values)
     try:
-        code = {"run": run_cmd, "list": list_cmd, "restore": restore_cmd, "check": check_cmd, "tasks": tasks_cmd}[opts.action](b, opts)
+        code = {"run": run_cmd, "list": list_cmd, "restore": restore_cmd, "check": check_cmd, "tasks": tasks_cmd, "add-task": add_task_cmd}[opts.action](b, opts)
     except subprocess.CalledProcessError as e:
         die(f"{e.cmd[0]} failed with status {e.returncode}: {((e.stderr or e.stdout or '').strip())[-300:]}")
     sys.exit(code)
