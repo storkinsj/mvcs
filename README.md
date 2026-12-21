@@ -80,7 +80,7 @@ restores it. For anything inside a container that needs its own backup (a databa
 is a small file in `/etc/pve-ctr-backup.d/` **on the node that runs the backup**, naming the images it applies to and a command to run
 inside the container; `pve-ctr-backup add-task FILE` checks a file and puts it there. No program is built in or shipped; a tested PostgreSQL example and an untested Redis one are in
 `docs/examples/backup-tasks/`. The step-by-step guide, including where task files live, how to keep your own out of git and how to
-restore, is [docs/backups.md](docs/backups.md). That file is also an assistant skill (the same text, linked as
+restore, is [docs/backups.md](docs/backups.md). That file is the assistant skill itself (it is a link to
 `.claude/skills/pve-ctr-backups/SKILL.md`), and the package installs it on every node under `/usr/share/doc/pve-microvm-local/`.
 
 ## Where everything lives
@@ -117,7 +117,7 @@ Used by it but not installed by the package:
 | `patches/`, `tools/` | the `qemu-server` patches and the scripts that make them |
 | `test/` | `test/run-all.sh` runs every `test/*-checks.py` (each with `python3 -I`), the Go checks in `ctr-init/` and `gitleaks`; it needs no cluster. The same runs on every push and pull request (`.github/workflows/test.yml`). An optional git-ignored `site-patterns.local` (one regular expression per line) makes it also fail when a committed file contains your own node names or addresses |
 | `docs/micro-vm-container-design.md` | the design and the decisions behind it |
-| `docs/storage.md` | the storage guide, also an assistant skill (`.claude/skills/pve-ctr-storage/SKILL.md` links to it) |
+| `docs/storage.md` | the storage guide, also an assistant skill (`docs/storage.md` is a link to `.claude/skills/pve-ctr-storage/SKILL.md`) |
 | `docs/storage-pilot.md` | the build log: what was tried, measured and decided, newest last |
 
 ## Licence and credit

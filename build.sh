@@ -5,14 +5,12 @@ cd "$(dirname "$0")"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 cp -r package/. "$tmp/"
 find "$tmp" -name __pycache__ -type d -prune -exec rm -rf {} +  # never ship byte code from a local test run
-# the backup guide, its examples and the assistant skill (a link to the guide, as in the repository)
+# the guides are the skills: the real file is .claude/skills/pve-ctr-NAME/SKILL.md and NAME.md beside it is a link, as in the repository
 doc=$tmp/usr/share/doc/pve-microvm-local
-install -D -m 644 docs/backups.md "$doc/backups.md"
 for f in docs/examples/backup-tasks/*.conf; do install -D -m 644 "$f" "$doc/examples/backup-tasks/$(basename "$f")"; done
-install -D -m 644 docs/storage.md "$doc/storage.md"
 for s in backups storage; do
-  install -d "$doc/skills/pve-ctr-$s"
-  ln -s "../../$s.md" "$doc/skills/pve-ctr-$s/SKILL.md"
+  install -D -m 644 ".claude/skills/pve-ctr-$s/SKILL.md" "$doc/skills/pve-ctr-$s/SKILL.md"
+  ln -s "skills/pve-ctr-$s/SKILL.md" "$doc/$s.md"
 done
 install -d "$tmp/usr/lib/pve-microvm/patches"
 install -m 644 patches/*.patch "$tmp/usr/lib/pve-microvm/patches/"
